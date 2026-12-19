@@ -131,13 +131,22 @@ app.use((error: any, _req: express.Request, res: express.Response, next: express
   res.status(500).send("Internal server error");
 });
 
+// The connection to the PostgreSQL inside the image: the application user and
+// database it creates, over the socket directory the postgres image uses. They
+// are fixed, as they were in the TCP default this replaces, so that changing
+// what the schema upgrade targets does not change what the replicator opens.
+function defaultConnectionString(): string {
+  return 'postgresql://repl@localhost/replicator?host=%2Fvar%2Frun%2Fpostgresql';
+}
+
 async function initializeReplicator() {
   if (logLevelError) {
     throw logLevelError;
   }
 
-  const pgConnection = process.env.JINAGA_POSTGRESQL ||
-    'postgresql://repl:replpw@localhost:5432/replicator';
+  // The image's PostgreSQL accepts connections on its unix socket only, and
+  // trusts the application user there, so the default carries no password.
+  const pgConnection = process.env.JINAGA_POSTGRESQL || defaultConnectionString();
   const policiesPath = process.env.JINAGA_POLICIES || 'policies';
   const authenticationPath = process.env.JINAGA_AUTHENTICATION || 'authentication';
   const subscriptionPath = process.env.JINAGA_SUBSCRIPTIONS || 'subscriptions';

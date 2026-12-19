@@ -155,6 +155,18 @@ rollback() {
   docker rm -f jr-rollback >/dev/null
 }
 
+# tcp_login CONTAINER USER PASSWORD: whether a second container on the network
+# can log in to the replicator's PostgreSQL over TCP. Both images carry psql.
+tcp_login() {
+  docker run --rm --network $NET -e PGPASSWORD="$3" --entrypoint psql "$IMAGE_NEW" \
+    -h "$1" -U "$2" -d replicator -Atc 'select 1' >/dev/null 2>&1
+}
+tcp_refused() { ! tcp_login "$@"; }
+# exited_with CONTAINER TEXT: the container has stopped, and its log has TEXT.
+exited_with() {
+  [ "$(docker inspect "$1" --format '{{.State.Status}}')" = exited ] && docker logs "$1" 2>&1 | grep -q "$2"
+}
+
 probes() {
   local pair img mode spec group fixture out
   for pair in "$IMAGE_OLD old" "$IMAGE_NEW new"; do
@@ -192,6 +204,38 @@ probes() {
       fi
       docker rm -f jr-probe >/dev/null
     done
+    # Database access: no known password reaches the image's PostgreSQL.
+    start jr-probe "$img" open 18090 -
+    wait_ready 18090 >/dev/null
+    if [ $mode = new ]; then
+      expect "D1 the old superuser password does not log in over TCP" tcp_refused jr-probe postgres adminpw
+      expect "D1 the old application password does not log in over TCP" tcp_refused jr-probe repl replpw
+    else
+      tcp_login jr-probe postgres adminpw && echo "INFO  D1 the superuser logs in over TCP with adminpw, so a neighbouring container has full access"
+    fi
+    docker rm -f jr-probe >/dev/null
+    if [ $mode = new ]; then
+      start jr-probe "$img" open 18090 - -e JINAGA_POSTGRES_LISTEN_ADDRESSES='*'
+      sleep 8
+      expect "D2 opening TCP without passwords is refused at start" exited_with jr-probe 'JINAGA_POSTGRES_LISTEN_ADDRESSES opens PostgreSQL'
+      docker rm -f jr-probe >/dev/null
+      start jr-probe "$img" open 18090 - -e JINAGA_POSTGRES_LISTEN_ADDRESSES='*' \
+        -e POSTGRES_PASSWORD=harness-super -e APP_PASSWORD=harness-app
+      wait_ready 18090 >/dev/null
+      expect "D3 with TCP open and passwords given, the superuser logs in with its own" tcp_login jr-probe postgres harness-super
+      expect "D3 and the application user logs in with its own" tcp_login jr-probe repl harness-app
+      expect "D3 and the old default does not" tcp_refused jr-probe postgres adminpw
+      docker rm -f jr-probe >/dev/null
+      mkdir -p "$WORK/secrets"
+      printf 'file-super\n' > "$WORK/secrets/super"; printf 'file-app\n' > "$WORK/secrets/app"
+      start jr-probe "$img" open 18090 - -e JINAGA_POSTGRES_LISTEN_ADDRESSES='*' -v "$WORK/secrets:/run/secrets:ro" \
+        -e POSTGRES_PASSWORD_FILE=/run/secrets/super -e APP_PASSWORD_FILE=/run/secrets/app
+      wait_ready 18090 >/dev/null
+      expect "D4 passwords read from files log in, without the trailing newline" tcp_login jr-probe postgres file-super
+      expect "D4 and so does the application user's" tcp_login jr-probe repl file-app
+      docker rm -f jr-probe >/dev/null
+      rm -rf "$WORK/secrets"
+    fi
     if [ $mode = new ]; then
       start jr-probe "$img" open 18090 - -e JINAGA_MAX_SAVE_LINE_BYTES=4194304
       wait_ready 18090 >/dev/null
