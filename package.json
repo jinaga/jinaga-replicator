@@ -27,7 +27,7 @@
     "chardet": "^2.0.0",
     "express": "^4.21.2",
     "jinaga": "^6.17.1",
-    "jinaga-server": "^3.9.0",
+    "jinaga-server": "~3.9.1",
     "jsonwebtoken": "^9.0.2",
     "jwks-rsa": "^3.2.0",
     "pg": "^8.13.1"
