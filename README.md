@@ -668,13 +668,21 @@ docker run -d --name my-replicator -p8080:8080 jinaga/jinaga-replicator
 
 ## Release
 
-To release a new version of Jinaga replicator, bump the version number, push the tag, and let GitHub Actions do the rest.
+To release a new version of Jinaga replicator, run the **Release** workflow from the Actions tab and choose the kind of release: `patch`, `minor` or `major`. It bumps the version in `package.json`, commits it, and pushes the commit and the `v` tag to the branch it ran on. Pushing the tag builds and publishes the Docker image. The workflow needs a `RELEASE_PAT` repository secret, so that the tag it pushes starts the image build.
+
+```bash
+gh workflow run release.yml --ref main -f release_type=minor
+```
+
+Run it from `main`. The bump is committed to the branch the workflow runs on, so a run from any other branch tags that branch.
+
+To release by hand instead, do the same steps yourself.
 
 ```bash
 git checkout main
 git pull
-npm version patch
+npm version patch   # or minor, or major
 git push --follow-tags
 ```
 
-Use `npm version minor` or `npm version major` instead when the release calls for it. Before releasing, run the upgrade and feature harness in [`test/upgrade`](test/upgrade/README.md) against a release candidate.
+Choose the type by what the release changes. A fix that needs no operator action is a patch. A new feature that leaves existing configuration working is a minor release. A change that stops an existing policy, subscription, or setting from working is a major release. Before releasing, run the upgrade and feature harness in [`test/upgrade`](test/upgrade/README.md) against a release candidate.
