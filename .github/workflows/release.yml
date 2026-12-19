@@ -1,9 +1,19 @@
-name: Patch Release
+name: Release
 
 # workflow_dispatch restricts triggering to users with write access (maintainers/collaborators).
 # No additional permission check is needed.
 on:
   workflow_dispatch:
+    inputs:
+      release_type:
+        description: 'Version bump type'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
 
 jobs:
   release:
@@ -30,8 +40,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Bump patch version
-        run: npm version patch
+      # The input is passed through the environment rather than interpolated
+      # into the script, so the shell never sees it as code.
+      - name: Bump version
+        env:
+          RELEASE_TYPE: ${{ inputs.release_type }}
+        run: npm version "$RELEASE_TYPE"
 
       - name: Push commit and tag
         run: git push --follow-tags
