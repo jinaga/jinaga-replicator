@@ -1,0 +1,26 @@
+authorization {
+    any Jinaga.User
+    any H.Folder
+    any H.Doc
+    any H.Json
+}
+distribution {
+    share (f: H.Folder) {
+        d: H.Doc [
+            d->folder: H.Folder = f
+        ]
+    } => d
+    with everyone
+}
+content {
+    H.Doc {
+        hash h
+        maxBytes 16
+        mediaType "text/plain"
+    }
+    H.Json {
+        hash h
+        maxBytes 64
+        mediaType "application/json"
+    }
+}

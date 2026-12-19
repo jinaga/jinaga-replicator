@@ -9,6 +9,7 @@
 # replicator never receives a later schema on its own. Once PostgreSQL is up,
 # this script applies jinaga-server's setup.sql, which is idempotent: every
 # change in it is guarded, and a database already up to date is left as it is.
+# It then grants the application user access to the content table.
 # The replicator starts at the same time, so /health and /ready answer
 # throughout, but it waits for the marker file before it opens the fact store.
 # Set JINAGA_SKIP_DATABASE_SETUP=true to skip the upgrade.
@@ -52,8 +53,17 @@ setup_database() {
     echo "Database setup: applying $setup_sql to $APP_DATABASE."
     # Notices report each guarded step that had nothing to do, such as an
     # extension that already exists, which on every start is noise.
+    #
+    # The application user's grants are made by the keystore image's init
+    # script, which predates the content table, and only on an empty data
+    # folder. So the grant on content is made here, where it also reaches a data
+    # folder written by an earlier release. It is idempotent.
     if PGOPTIONS="-c client_min_messages=warning" psql -v ON_ERROR_STOP=1 -q -X \
-        -U "${POSTGRES_USER:-postgres}" -d "$APP_DATABASE" -f "$setup_sql"; then
+        -U "${POSTGRES_USER:-postgres}" -d "$APP_DATABASE" -f "$setup_sql" &&
+       PGOPTIONS="-c client_min_messages=warning" psql -v ON_ERROR_STOP=1 -q -X \
+        -v app_user="$APP_USERNAME" \
+        -U "${POSTGRES_USER:-postgres}" -d "$APP_DATABASE" -f - \
+        <<<'GRANT SELECT, INSERT ON TABLE public.content TO :app_user;'; then
       echo "Database setup: complete."
     else
       echo "Database setup: FAILED. The replicator will start with the schema as it is." >&2
