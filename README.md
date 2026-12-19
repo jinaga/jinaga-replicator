@@ -152,6 +152,7 @@ Policy files have three sections:
 - **authorization**: Who is authorized to write facts.
 - **distribution**: To whom to distribute facts.
 - **purge**: Conditions under which to purge facts.
+- **content**: Which fact types carry an uploaded object, and what the object may be. See [Content](#content).
 
 Here is an example policy file:
 
@@ -197,6 +198,30 @@ purge {
 You can produce a policy file from .NET using the `dotnet jinaga` command line tool, or from JavaScript using the `jinaga` package.
 
 An authorization rule that can never pass is refused when the policy file is loaded. A rule runs before the fact it authorizes is saved, so a rule that walks to successors of that fact, or that reads a predecessor of it inside a negative existential condition, finds nothing and would refuse every write. Since `jinaga` 6.14, such a rule fails with an `AuthorizationRuleError` naming the label, and the replicator fails initialization. A policy file that loaded under an earlier replicator may therefore fail after an upgrade. Rewrite the rule to walk the fact's predecessors before its first successor join.
+
+### Content
+
+A fact can name a large object, such as a document or an image, by its hash. The object itself is uploaded separately and stored on the replicator's disk, so the fact stays small. A `content` section in a policy file declares which fact types carry an object:
+
+```
+content {
+    Blog.Image {
+        hash contentHash
+        maxBytes 5242880
+        mediaType field contentType in "image/jpeg", "image/png"
+    }
+}
+```
+
+- `hash` names the field that holds the object's hash (a base64 SHA-512 digest).
+- `maxBytes` is the largest object the replicator accepts for that type.
+- `mediaType` is optional. Write `mediaType "application/pdf"` for one fixed type, `mediaType field contentType` for a type the fact states, or add `in "image/jpeg", "image/png"` to limit that field. With no clause, any type is accepted and served as `application/octet-stream`. The `mediaTypes` clause of earlier versions is gone: a policy file that still has one fails to load, and the log names the replacement.
+
+Every declared type needs an authorization rule, because a fact nobody may create can carry no object. A policy that declares one without a rule fails initialization.
+
+A client uploads an object with `PUT /jinaga/content/{factType}/{factHash}`, after the fact is saved. The replicator checks the bytes against the hash in the fact, the declared size and the declared media type, and stores them. Uploading the same object again is answered without storing it twice. A read route is not part of this release.
+
+The routes are mounted when the policy has a `content` section and `JINAGA_CONTENT` names a directory. The image sets `JINAGA_CONTENT=/var/lib/replicator/content` and declares it a volume, so mount a volume there to keep the objects. The object store publishes with hard links, so the volume must be on a filesystem that supports them. A local Docker volume does; some network mounts do not. Unset or empty `JINAGA_CONTENT` leaves the content routes off, and a policy's `content` section then has no effect. A policy reload rebuilds the routes from the new declarations.
 
 ### Mounting Policy Files
 
@@ -414,6 +439,18 @@ readinessProbe:
   periodSeconds: 10
 ```
 
+## Upgrading from 4.0 to 4.1
+
+Version 4.1 upgrades `jinaga` to 7.0 and `jinaga-server` to 4.0, and mounts the content routes. No database migration is needed. Check these before you upgrade:
+
+- **`mediaTypes` is gone from content declarations.** A policy file whose `content` section still has a `mediaTypes` line fails to load. See [Content](#content) for the replacement. Before this version a `content` section had no effect, so a file that has one was never exercised.
+- **More distribution rules load.** `jinaga` 7 accepts a distribution rule when jinaga-spec's `Rule.check` does, including rules whose feeds are disconnected or products, which 4.0 refused with `initialization failed`. A rule that loads is enforced. A subscription file with a disconnected specification is still refused.
+- **A policy with a `content` section mounts routes.** With the image's default `JINAGA_CONTENT`, a policy that declares content serves `PUT /jinaga/content/{factType}/{factHash}`. Mount a volume at `/var/lib/replicator/content` to keep the objects. Set `JINAGA_CONTENT` to an empty value to leave the routes off.
+- **Clients on `jinaga` 7 treat a 403 as final.** A client that registers for a feed and is refused no longer waits for the refusal to change. This is a change in the client library, so it reaches an application when that application moves to `jinaga` 7, whatever the replicator version.
+- **Content writes are logged.** Each upload writes one line naming the user, the content key and the answer. Refusals are logged at `warn`.
+
+There is no read route for content in this version, so an uploaded object cannot yet be fetched.
+
 ## Upgrading from 3.x to 4.0
 
 Version 4.0 upgrades `jinaga` to 6.17 and `jinaga-server` to 3.9. Most of what changes is fixed behaviour, but four things need your attention: some policy and subscription files that 3.x loaded are now refused, the database schema gains a constraint, facts over 1 MiB are refused, and some feeds are read again from the start.
@@ -526,6 +563,7 @@ The Jinaga Replicator can be configured using environment variables. Below are t
 - `JINAGA_POLICIES_WATCH`: Set to `true` to hot-reload policy files without a restart. When enabled, each request cheaply checks (via `stat`) whether the `.policy` files or the `no-security-policies` marker under `JINAGA_POLICIES` have changed — added, edited, or removed — and, if so, rebuilds the rules in the background. Subsequent requests enforce the new rules while in-flight requests finish against the old ones. If a changed file fails to parse, the currently loaded rules are kept and the error is logged. Because it relies on `stat` rather than filesystem-change events, it works over network-mounted policy directories (SMB/NFS, e.g. Azure Files) where inotify-style events are not delivered, adds no background poll loop while idle, and is scale-to-zero friendly. Default is `false`.
 - `JINAGA_AUTHENTICATION`: The path to the directory where the replicator will look for authentication provider files. Default is `authentication`.
 - `JINAGA_SUBSCRIPTIONS`: The path to the directory where the replicator will look for subscription files. Default is `subscriptions`.
+- `JINAGA_CONTENT`: The directory where the replicator keeps uploaded content objects. The image sets it to `/var/lib/replicator/content`. When it is unset or empty, the content routes are not mounted. See [Content](#content).
 - `POSTGRES_POOL_MAX`: The maximum number of connections in each PostgreSQL pool the replicator opens. Default is `10`. Must be a whole number of at least `1`.
 - `POSTGRES_IDLE_TIMEOUT_MILLIS`: How long, in milliseconds, an idle connection stays in the pool before it is closed. Default is `30000`. Must be a whole number of at least `0`.
 - `POSTGRES_CONNECTION_TIMEOUT_MILLIS`: How long, in milliseconds, a request waits for a connection to come free before failing. Default is `0`, which waits forever. Must be a whole number of at least `0`.
@@ -535,7 +573,7 @@ The Jinaga Replicator can be configured using environment variables. Below are t
 - `JINAGA_MAX_SAVE_LINE_BYTES`: The largest line, in bytes, that a `POST /jinaga/save` in the graph format (`application/x-jinaga-graph-v1`, which the Jinaga client uses) may carry. A line holds one fact's fields, a public key or a signature, so in effect this is the largest fact the replicator accepts. A request with a longer line is refused with `413 Payload Too Large`, and nothing in it is saved. Default is `1048576` (1 MiB). Must be a whole number of at least `1`; any other value fails initialization.
 
   The default is lower than `jinaga-server`'s own (16 MiB) on purpose. Facts are replicated to every node and client they are shared with and can never be changed, so large content belongs in a content store, with only its hash in a fact. A request over 1 MB is already refused by nginx's default `client_max_body_size`, and the Jinaga client sizes its save batches to stay under it, so a larger fact would not reach most replicators anyway. A smaller limit also bounds the memory a single request can hold before it is refused. If your application does store larger facts, raise the limit, and set the same value on every replicator in the mesh: a fact that one node accepts and another refuses stays queued on the node that accepted it.
-- `JINAGA_SKIP_DATABASE_SETUP`: Set to `true` to start without applying the database schema upgrade described in [Upgrading from 3.x to 4.0](#upgrading-from-3x-to-40). Default is `false`. Use it only if you apply `setup.sql` yourself, for example in a maintenance window on a very large database.
+- `JINAGA_SKIP_DATABASE_SETUP`: Set to `true` to start without applying the database schema upgrade described in [Upgrading from 3.x to 4.0](#upgrading-from-3x-to-40). Default is `false`. Use it only if you apply `setup.sql` yourself, for example in a maintenance window on a very large database. The upgrade also grants the application user access to the `content` table, so if you skip it, run `GRANT SELECT, INSERT ON TABLE public.content TO <application user>;` yourself.
 - `OTEL_EXPORTER_OTLP_ENDPOINT`: The OpenTelemetry OTLP endpoint accepting gRPC. If not set, OpenTelemetry will not be enabled.
 - `OTEL_SERVICE_NAME`: The OpenTelemetry service name. Default is `jinaga-replicator`.
 

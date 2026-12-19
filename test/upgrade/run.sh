@@ -164,13 +164,21 @@ probes() {
       start jr-probe "$img" $fixture 18090 -
       out=$(wait_ready 18090)
       if [ $mode = new ]; then
-        expect "F4 $fixture fails initialization" grep -q "initialization failed" <<<"$out"
+        case $fixture in
+          # jinaga 7 loads a distribution rule when jinaga-spec's Rule.check
+          # accepts it, which includes rules whose feeds are disconnected or
+          # products. A subscription is still refused.
+          refuse-disconnected|refuse-product)
+            expect "F4 $fixture loads on jinaga 7" grep -q '"ready"' <<<"$out";;
+          *)
+            expect "F4 $fixture fails initialization" grep -q "initialization failed" <<<"$out";;
+        esac
       else
         echo "INFO  F4 $fixture: $out"
       fi
       docker rm -f jr-probe >/dev/null
     done
-    for spec in "shapes open" "lineLimit open" "batch batch" "feeds feeds" "givenOnly given-only"; do
+    for spec in "shapes open" "lineLimit open" "batch batch" "feeds feeds" "givenOnly given-only" "content content"; do
       read -r group fixture <<<"$spec"
       start jr-probe "$img" $fixture 18090 -
       if wait_ready 18090 >/dev/null; then
@@ -194,6 +202,26 @@ probes() {
       expect "F13 JINAGA_MAX_SAVE_LINE_BYTES=1MB fails initialization, naming the variable" \
         bash -c "grep -q 'initialization failed' <<<'$out' && docker logs jr-probe 2>&1 | grep -q 'JINAGA_MAX_SAVE_LINE_BYTES is set to'"
       docker rm -f jr-probe >/dev/null
+      # Content (#82): the routes are off without JINAGA_CONTENT, the image
+      # declares the volume, and a policy reload changes the declared limit.
+      start jr-probe "$img" content 18090 - -e JINAGA_CONTENT=
+      wait_ready 18090 >/dev/null
+      node probes.mjs contentOff http://localhost:18090/jinaga new | grep -E '^(PASS|FAIL)' | tee "$WORK/probe.out"
+      failures=$((failures + $(grep -c '^FAIL' "$WORK/probe.out")))
+      docker rm -f jr-probe >/dev/null
+      expect "C6 the image declares /var/lib/replicator/content as a volume" \
+        bash -c "docker image inspect '$img' --format '{{json .Config.Volumes}}' | grep -q '/var/lib/replicator/content'"
+      rm -rf "$here/fixtures/.content-reload"; cp -R "$here/fixtures/content" "$here/fixtures/.content-reload"
+      start jr-probe "$img" .content-reload 18090 - -e JINAGA_POLICIES_WATCH=true
+      wait_ready 18090 >/dev/null
+      node probes.mjs contentLimit http://localhost:18090/jinaga new | grep -E '^(PASS|FAIL)' | tee "$WORK/probe.out"
+      failures=$((failures + $(grep -c '^FAIL' "$WORK/probe.out")))
+      sed -i.bak 's/maxBytes 16/maxBytes 64/' "$here/fixtures/.content-reload/policies/content.policy"
+      rm -f "$here/fixtures/.content-reload/policies/content.policy.bak"
+      EXPECT_STORED=true node probes.mjs contentLimit http://localhost:18090/jinaga new | grep -E '^(PASS|FAIL)' | tee "$WORK/probe.out"
+      failures=$((failures + $(grep -c '^FAIL' "$WORK/probe.out")))
+      docker rm -f jr-probe >/dev/null
+      rm -rf "$here/fixtures/.content-reload"
     fi
   done
 }

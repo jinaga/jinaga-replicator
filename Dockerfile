@@ -50,6 +50,14 @@ VOLUME /var/lib/replicator/subscriptions
 
 ENV JINAGA_SUBSCRIPTIONS=/var/lib/replicator/subscriptions
 
+# Uploaded content objects. The content routes are mounted when a policy has a
+# content section and this directory is set. The object store publishes with
+# hard links, so keep the volume on a filesystem that supports them.
+RUN mkdir -p /var/lib/replicator/content
+VOLUME /var/lib/replicator/content
+
+ENV JINAGA_CONTENT=/var/lib/replicator/content
+
 # Liveness check for the container runtime. Uses the /health endpoint, which
 # reports only that the process is alive and never depends on PostgreSQL, so a
 # transient database outage cannot trigger a restart. Orchestrators should probe

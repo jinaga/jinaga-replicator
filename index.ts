@@ -2,7 +2,7 @@ import shutdownTelemetry from "./telemetry/initialize";
 
 import express = require("express");
 import * as http from "http";
-import { JinagaServer, JinagaServerInstance } from "jinaga-server";
+import { exceptContentRoutes, JinagaServer, JinagaServerInstance } from "jinaga-server";
 import { authenticate, loadAuthenticationConfigurations } from "./authenticate";
 import { findUpstreamReplicators } from "./findUpstreamReplicators";
 import { waitForDatabaseSetup } from "./databaseSetup";
@@ -75,8 +75,12 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 app.set('port', process.env.PORT || 8080);
-app.use(express.json());
-app.use(express.text());
+// The content write route reads an object's bytes from the request stream, so a
+// body parser that ran first would consume the upload and leave the route with
+// nothing to store. exceptContentRoutes matches every path under /jinaga except
+// the content routes, so every other route keeps its parsers.
+app.use(exceptContentRoutes('/jinaga'), express.json());
+app.use(exceptContentRoutes('/jinaga'), express.text());
 
 // Health and readiness endpoints are registered before the server starts
 // listening so that orchestrators can probe the replicator throughout startup.
@@ -142,6 +146,9 @@ async function initializeReplicator() {
 
   const upstreamReplicators = findUpstreamReplicators();
   const maxSaveLineBytes = readMaxSaveLineBytes();
+  // The directory that holds uploaded content objects. Unset or empty, the
+  // content routes are not mounted and a policy's content section has no effect.
+  const contentDirectory = process.env.JINAGA_CONTENT || undefined;
 
   function buildInstance(ruleSet: RuleSet | undefined): JinagaServerInstance {
     return JinagaServer.create({
@@ -151,7 +158,9 @@ async function initializeReplicator() {
       authorization: ruleSet ? a => ruleSet.authorizationRules : undefined,
       distribution: ruleSet ? d => ruleSet.distributionRules : undefined,
       purgeConditions: ruleSet ? p => ruleSet.purgeConditions : undefined,
-      maxSaveLineBytes
+      maxSaveLineBytes,
+      contentDeclarations: contentDirectory ? ruleSet?.contentDeclarations : undefined,
+      contentDirectory
     });
   }
 

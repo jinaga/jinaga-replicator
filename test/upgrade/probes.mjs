@@ -5,6 +5,7 @@
 // With "new", each check must pass. With "old" (a 3.8.1 replicator, for
 // comparison) the outcome is printed and nothing fails, so one run of the
 // harness shows what changed.
+import { createHash } from "node:crypto";
 import { check as strictCheck, done, read, records, request, save, token, readFeeds } from "./lib.mjs";
 
 const [group, base, mode = "new"] = process.argv.slice(2);
@@ -199,6 +200,88 @@ let r: H.Root = { name: "given-only-${run}" }
     const after = await read(base, spec);
     check("F19 it returns nothing once a lock on the given exists",
       after.status === 200 && Array.isArray(after.json) && after.json.length === 0, short(after));
+  },
+
+  // #82 and #83: the content routes, behind the replicator's body parsers. A
+  // PUT of an object whose fact is saved is stored and answers 201; an old
+  // image answers 404 from Express, which is what the INFO lines show.
+  async content() {
+    const auth = token(`content-${run}`);
+    // A signed-in user must call /login once before saving.
+    const signedIn = await request(`${base}/login`, { method: "GET", auth });
+    if (signedIn.status !== 200) throw new Error(`login: ${short(signedIn)}`);
+    const folder = { type: "H.Folder", name: `content-${run}` };
+    const hashOf = bytes => createHash("sha512").update(bytes).digest("base64");
+    // Saves the fact that names `bytes`, then uploads `sent` (default: the same bytes).
+    async function put(type, name, bytes, contentType, { prefix = "", sent = bytes } = {}) {
+      const recs = records({ type, folder, h: hashOf(bytes), name });
+      const saved = await save(base, recs, { auth });
+      const ref = recs[recs.length - 1];
+      const url = `${base}${prefix}/content/${encodeURIComponent(ref.type)}/${encodeURIComponent(ref.hash)}`;
+      return { saved, response: await request(url, { method: "PUT", body: sent, contentType, auth }) };
+    }
+
+    const text = await put("H.Doc", "one", Buffer.from("hello"), "text/plain");
+    check("C1 a PUT of matching text/plain bytes for a saved H.Doc answers 201",
+      text.response.status === 201, short(text.response));
+
+    const doubled = await put("H.Doc", "two", Buffer.from("hello again"), "text/plain", { prefix: "/" });
+    check("C1 a PUT behind a doubled slash answers 201 too",
+      doubled.response.status === 201, short(doubled.response));
+
+    const json = await put("H.Json", "three", Buffer.from('{"a":1}'), "application/json");
+    check("C2 an application/json upload reaches the route with its bytes intact",
+      json.response.status === 201, short(json.response));
+
+    const mismatch = await put("H.Doc", "four", Buffer.from("hello"), "text/plain", { sent: Buffer.from("not hello") });
+    check("C2 control: bytes that do not match the fact's hash are refused, not stored",
+      mismatch.response.status >= 400 && mismatch.response.status !== 404, short(mismatch.response));
+
+    check("C3 saving and reading still go through the body parsers",
+      text.saved.status < 300, short(text.saved));
+  },
+
+  // #82 criterion 2: with JINAGA_CONTENT unset the routes are not mounted.
+  async contentOff() {
+    const auth = token(`content-${run}`);
+    // A signed-in user must call /login once before saving.
+    const signedIn = await request(`${base}/login`, { method: "GET", auth });
+    if (signedIn.status !== 200) throw new Error(`login: ${short(signedIn)}`);
+    const bytes = Buffer.from("hello");
+    const recs = records({ type: "H.Doc", folder: { type: "H.Folder", name: `off-${run}` }, h: createHash("sha512").update(bytes).digest("base64"), name: "off" });
+    await save(base, recs, { auth });
+    const ref = recs[recs.length - 1];
+    const response = await request(`${base}/content/${encodeURIComponent(ref.type)}/${encodeURIComponent(ref.hash)}`,
+      { method: "PUT", body: bytes, contentType: "text/plain", auth });
+    check("C4 with JINAGA_CONTENT unset the same PUT answers 404", response.status === 404, short(response));
+  },
+
+  // #82 criterion 4: a policy reload changes what the next PUT is held to. Run
+  // twice by run.sh, with the declared limit edited between the runs.
+  async contentLimit() {
+    const auth = token(`content-${run}`);
+    // A signed-in user must call /login once before saving.
+    const signedIn = await request(`${base}/login`, { method: "GET", auth });
+    if (signedIn.status !== 200) throw new Error(`login: ${short(signedIn)}`);
+    const bytes = Buffer.from("twenty bytes long!!!");
+    const recs = records({ type: "H.Doc", folder: { type: "H.Folder", name: `limit-${run}` }, h: createHash("sha512").update(bytes).digest("base64"), name: "limit" });
+    await save(base, recs, { auth });
+    const ref = recs[recs.length - 1];
+    const url = `${base}/content/${encodeURIComponent(ref.type)}/${encodeURIComponent(ref.hash)}`;
+    const expectStored = process.env.EXPECT_STORED === "true";
+    let response;
+    // A reload runs in the background after the first request that sees the
+    // changed file, so give it a few seconds to take effect.
+    for (let i = 0; i < 20; i++) {
+      response = await request(url, { method: "PUT", body: bytes, contentType: "text/plain", auth });
+      if (expectStored ? response.status === 201 : (response.status >= 400 && !/fact_missing/.test(response.text))) break;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    check(expectStored
+      ? "C5 after the policy raises maxBytes, the 20-byte object is stored"
+      : "C5 under maxBytes 16, a 20-byte object is refused (and not as a missing fact)",
+      expectStored ? response.status === 201 : (response.status >= 400 && !/fact_missing/.test(response.text)),
+      short(response));
   }
 };
 
