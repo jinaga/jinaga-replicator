@@ -447,6 +447,7 @@ Version 4.1 upgrades `jinaga` to 7.0 and `jinaga-server` to 4.0, and mounts the 
 - **More distribution rules load.** `jinaga` 7 accepts a distribution rule when jinaga-spec's `Rule.check` does, including rules whose feeds are disconnected or products, which 4.0 refused with `initialization failed`. A rule that loads is enforced. A subscription file with a disconnected specification is still refused.
 - **A policy with a `content` section mounts routes.** With the image's default `JINAGA_CONTENT`, a policy that declares content serves `PUT /jinaga/content/{factType}/{factHash}`. Mount a volume at `/var/lib/replicator/content` to keep the objects. Set `JINAGA_CONTENT` to an empty value to leave the routes off.
 - **Clients on `jinaga` 7 treat a 403 as final.** A client that registers for a feed and is refused no longer waits for the refusal to change. This is a change in the client library, so it reaches an application when that application moves to `jinaga` 7, whatever the replicator version.
+- **The image's PostgreSQL listens on its unix socket only.** The replicator connects through it, and the baked-in passwords `adminpw` and `replpw` are gone. A container that connected to the image's PostgreSQL over TCP must now set `JINAGA_POSTGRES_LISTEN_ADDRESSES` and give passwords. See [Database access](#database-access).
 - **Content writes are logged.** Each upload writes one line naming the user, the content key and the answer. Refusals are logged at `warn`.
 
 There is no read route for content in this version, so an uploaded object cannot yet be fetched.
@@ -558,12 +559,14 @@ The Jinaga Replicator can be configured using environment variables. Below are t
 ### Environment Variables
 
 - `PORT`: The port on which the replicator will listen. Default is `8080`.
-- `JINAGA_POSTGRESQL`: The PostgreSQL connection string. Default is `postgresql://repl:replpw@localhost:5432/replicator`.
+- `JINAGA_POSTGRESQL`: The PostgreSQL connection string. Default is the image's own database over its unix socket, `postgresql://repl@localhost/replicator?host=%2Fvar%2Frun%2Fpostgresql`, which carries no password. See [Database access](#database-access).
 - `JINAGA_POLICIES`: The path to the directory where the replicator will look for policy files. Default is `policies`.
 - `JINAGA_POLICIES_WATCH`: Set to `true` to hot-reload policy files without a restart. When enabled, each request cheaply checks (via `stat`) whether the `.policy` files or the `no-security-policies` marker under `JINAGA_POLICIES` have changed — added, edited, or removed — and, if so, rebuilds the rules in the background. Subsequent requests enforce the new rules while in-flight requests finish against the old ones. If a changed file fails to parse, the currently loaded rules are kept and the error is logged. Because it relies on `stat` rather than filesystem-change events, it works over network-mounted policy directories (SMB/NFS, e.g. Azure Files) where inotify-style events are not delivered, adds no background poll loop while idle, and is scale-to-zero friendly. Default is `false`.
 - `JINAGA_AUTHENTICATION`: The path to the directory where the replicator will look for authentication provider files. Default is `authentication`.
 - `JINAGA_SUBSCRIPTIONS`: The path to the directory where the replicator will look for subscription files. Default is `subscriptions`.
 - `JINAGA_CONTENT`: The directory where the replicator keeps uploaded content objects. The image sets it to `/var/lib/replicator/content`. When it is unset or empty, the content routes are not mounted. See [Content](#content).
+- `JINAGA_POSTGRES_LISTEN_ADDRESSES`: Opens the image's PostgreSQL to TCP, for example `*`. Default is empty, which means the unix socket only. It is refused unless both passwords below are given. See [Database access](#database-access).
+- `POSTGRES_PASSWORD` and `APP_PASSWORD`, or `POSTGRES_PASSWORD_FILE` and `APP_PASSWORD_FILE`: The passwords of the image's PostgreSQL superuser and application user. Needed only when `JINAGA_POSTGRES_LISTEN_ADDRESSES` is set. Otherwise a random password is generated for each on first start, and nothing uses it.
 - `POSTGRES_POOL_MAX`: The maximum number of connections in each PostgreSQL pool the replicator opens. Default is `10`. Must be a whole number of at least `1`.
 - `POSTGRES_IDLE_TIMEOUT_MILLIS`: How long, in milliseconds, an idle connection stays in the pool before it is closed. Default is `30000`. Must be a whole number of at least `0`.
 - `POSTGRES_CONNECTION_TIMEOUT_MILLIS`: How long, in milliseconds, a request waits for a connection to come free before failing. Default is `0`, which waits forever. Must be a whole number of at least `0`.
@@ -576,6 +579,24 @@ The Jinaga Replicator can be configured using environment variables. Below are t
 - `JINAGA_SKIP_DATABASE_SETUP`: Set to `true` to start without applying the database schema upgrade described in [Upgrading from 3.x to 4.0](#upgrading-from-3x-to-40). Default is `false`. Use it only if you apply `setup.sql` yourself, for example in a maintenance window on a very large database. The upgrade also grants the application user access to the `content` table, so if you skip it, run `GRANT SELECT, INSERT ON TABLE public.content TO <application user>;` yourself.
 - `OTEL_EXPORTER_OTLP_ENDPOINT`: The OpenTelemetry OTLP endpoint accepting gRPC. If not set, OpenTelemetry will not be enabled.
 - `OTEL_SERVICE_NAME`: The OpenTelemetry service name. Default is `jinaga-replicator`.
+
+### Database access
+
+The image runs its own PostgreSQL. Since 4.1 that PostgreSQL accepts connections on its unix socket only, and the replicator connects through the socket as the application user, which the image trusts there. No password protects the database, because there is no network path to it, and no password is baked into the image. Earlier versions set known passwords (`adminpw` for the superuser and `replpw` for the application user) and listened on TCP, so any container on the same Docker network, or a sidecar in the same Kubernetes pod, could connect as the superuser. A data folder written by an earlier version keeps those two passwords, but nothing can reach them over the network now.
+
+To reach the image's PostgreSQL from another container, for example to take a backup, set `JINAGA_POSTGRES_LISTEN_ADDRESSES` and give both passwords:
+
+```bash
+docker run -d --name my-replicator -p8080:8080 \
+  -e JINAGA_POSTGRES_LISTEN_ADDRESSES='*' \
+  -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password \
+  -e APP_PASSWORD_FILE=/run/secrets/app_password \
+  jinaga/jinaga-replicator
+```
+
+The replicator refuses to start if the listen addresses are set without both passwords, so a published port is never protected by a password that anyone can read. The passwords take effect when the data folder is first created. On an existing data folder, change them with `ALTER ROLE`.
+
+To use a PostgreSQL of your own instead, set `JINAGA_POSTGRESQL` to its connection string.
 
 ### Example Configuration
 

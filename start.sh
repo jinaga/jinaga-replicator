@@ -28,7 +28,53 @@ export JINAGA_DATABASE_SETUP_MARKER=/tmp/jinaga-database-setup
 # outcome before the replicator can read it.
 rm -f "$JINAGA_DATABASE_SETUP_MARKER"
 
-/usr/local/bin/docker-entrypoint.sh postgres &
+# Database access. The embedded PostgreSQL accepts connections on its unix socket
+# only, and the replicator connects through that socket, where the image trusts
+# local users. So no password authenticates anything, and none is baked into the
+# image. The entrypoint still wants a superuser password, and the keystore
+# image's init script wants one for the application user, so each is generated
+# at random on first start, or read from the environment or a file.
+#
+# JINAGA_POSTGRES_LISTEN_ADDRESSES, for example '*', also opens PostgreSQL to
+# TCP. That is refused unless both passwords are given, through
+# POSTGRES_PASSWORD and APP_PASSWORD or their _FILE forms, so a published port
+# is never protected by a password that anyone can read.
+secret_from() {
+  # secret_from NAME: echoes the value of NAME or of the file NAME_FILE names.
+  local name=$1 file_name=${1}_FILE
+  local value=${!name:-} file=${!file_name:-}
+  if [ -n "$value" ] && [ -n "$file" ]; then
+    echo "Both $name and $file_name are set. Set one." >&2
+    return 1
+  fi
+  if [ -n "$file" ]; then
+    [ -r "$file" ] || { echo "$file_name names $file, which cannot be read." >&2; return 1; }
+    value=$(<"$file")
+  fi
+  printf '%s' "$value"
+}
+
+listen_addresses=${JINAGA_POSTGRES_LISTEN_ADDRESSES:-}
+superuser_password=$(secret_from POSTGRES_PASSWORD) || exit 1
+application_password=$(secret_from APP_PASSWORD) || exit 1
+
+if [ -n "$listen_addresses" ] && { [ -z "$superuser_password" ] || [ -z "$application_password" ]; }; then
+  echo "JINAGA_POSTGRES_LISTEN_ADDRESSES opens PostgreSQL to TCP, so POSTGRES_PASSWORD and APP_PASSWORD (or POSTGRES_PASSWORD_FILE and APP_PASSWORD_FILE) must both be set." >&2
+  exit 1
+fi
+
+random_secret() {
+  tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32
+}
+[ -n "$superuser_password" ] || superuser_password=$(random_secret)
+[ -n "$application_password" ] || application_password=$(random_secret)
+
+# The entrypoint reads POSTGRES_PASSWORD, and fails if its _FILE form is set
+# too, so hand it the value alone.
+unset POSTGRES_PASSWORD_FILE APP_PASSWORD_FILE
+export POSTGRES_PASSWORD="$superuser_password" APP_PASSWORD="$application_password"
+
+/usr/local/bin/docker-entrypoint.sh postgres -c "listen_addresses=$listen_addresses" &
 postgres_pid=$!
 
 cd /replicator
@@ -42,9 +88,12 @@ setup_database() {
     outcome=skipped
   else
     # The entrypoint first runs a temporary server to initialize an empty data
-    # folder, and that server listens on no TCP address. Waiting on TCP, rather
-    # than on the socket, therefore waits for the server that stays up.
-    until pg_isready -q -h 127.0.0.1 -p "${PGPORT:-5432}" -U "${POSTGRES_USER:-postgres}"; do
+    # folder, and that server listens on the same socket as the one that stays
+    # up. The entrypoint then replaces itself with the server it was started to
+    # run, so the process this script started is named postgres only once the
+    # temporary server has gone. Wait for that, then for the socket to answer.
+    until [ "$(cat "/proc/$postgres_pid/comm" 2>/dev/null)" = postgres ] &&
+        pg_isready -q -p "${PGPORT:-5432}" -U "${POSTGRES_USER:-postgres}"; do
       if ! kill -0 "$postgres_pid" 2>/dev/null; then
         return
       fi

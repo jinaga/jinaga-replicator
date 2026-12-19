@@ -24,9 +24,10 @@ ENV NODE_ENV=production
 
 RUN npm ci
 
-ENV POSTGRES_PASSWORD=adminpw
+# No password is set here. The embedded PostgreSQL accepts connections on its
+# unix socket only, and start.sh generates the passwords it still needs, or
+# reads them from POSTGRES_PASSWORD, APP_PASSWORD or their _FILE forms.
 ENV APP_USERNAME=repl
-ENV APP_PASSWORD=replpw
 ENV APP_DATABASE=replicator
 
 RUN apk add --update nodejs npm
