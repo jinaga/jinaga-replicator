@@ -4,9 +4,10 @@ import express = require("express");
 import * as http from "http";
 import { exceptContentRoutes, JinagaServer, JinagaServerInstance } from "jinaga-server";
 import { authenticate, loadAuthenticationConfigurations } from "./authenticate";
+import { readFeedLog } from "./feedLog";
 import { findUpstreamReplicators } from "./findUpstreamReplicators";
-import { waitForDatabaseSetup } from "./databaseSetup";
-import { initializeHealthCheck, livenessHandler, notReadyReason, readinessHandler, setInitializationFailed, setReady, setWaitingForDatabaseSetup, shutdownHealthCheck } from "./health";
+import { waitForDatabase, waitForDatabaseSetup } from "./databaseSetup";
+import { initializeHealthCheck, livenessHandler, notReadyReason, readinessHandler, setInitializationFailed, setReady, setWaitingForDatabase, setWaitingForDatabaseSetup, shutdownHealthCheck } from "./health";
 import { loadPolicies } from "./loadPolicies";
 import { readMaxSaveLineBytes } from "./saveLineLimit";
 import { loadSubscriptions, runSubscriptions } from "./subscriptions";
@@ -155,6 +156,10 @@ async function initializeReplicator() {
 
   const upstreamReplicators = findUpstreamReplicators();
   const maxSaveLineBytes = readMaxSaveLineBytes();
+  const feedLog = readFeedLog();
+  if (feedLog) {
+    Trace.info("The feed log is enabled. No other replicator with a feed log may use this database.");
+  }
   // The directory that holds uploaded content objects. Unset or empty, the
   // content routes are not mounted and a policy's content section has no effect.
   const contentDirectory = process.env.JINAGA_CONTENT || undefined;
@@ -168,6 +173,7 @@ async function initializeReplicator() {
       distribution: ruleSet ? d => ruleSet.distributionRules : undefined,
       purgeConditions: ruleSet ? p => ruleSet.purgeConditions : undefined,
       maxSaveLineBytes,
+      feedLog,
       contentDeclarations: contentDirectory ? ruleSet?.contentDeclarations : undefined,
       contentDirectory
     });
@@ -188,6 +194,15 @@ async function initializeReplicator() {
   // The active replicator instance plus the disposer for the subscriptions
   // attached to its fact manager. Reloading rebuilds this and swaps it in.
   let current: RunningReplicator = { instance: buildInstance(ruleSet), stopSubscriptions: () => { } };
+
+  // Do not serve from a database that lacks what jinaga-server needs.
+  setWaitingForDatabase(true);
+  try {
+    await waitForDatabase(() => current.instance.ready());
+  }
+  finally {
+    setWaitingForDatabase(false);
+  }
 
   // Attach the initial subscriptions before mounting /jinaga. In the
   // listen-first model the server is already accepting connections, so mounting

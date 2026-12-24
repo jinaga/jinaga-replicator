@@ -7,9 +7,10 @@
 # Schema upgrade. The postgres entrypoint runs /docker-entrypoint-initdb.d only
 # when the data folder is empty, so a data folder written by an earlier
 # replicator never receives a later schema on its own. Once PostgreSQL is up,
-# this script applies jinaga-server's setup.sql, which is idempotent: every
-# change in it is guarded, and a database already up to date is left as it is.
-# It then grants the application user access to the content table.
+# this script applies jinaga-server's setup.sql and then its grant.sql, which
+# gives the application user what that version of the server uses. Both are
+# idempotent: a database already up to date is left as it is. They run in one
+# transaction, so an upgrade that fails changes nothing.
 # The replicator starts at the same time, so /health and /ready answer
 # throughout, but it waits for the marker file before it opens the fact store.
 # Set JINAGA_SKIP_DATABASE_SETUP=true to skip the upgrade.
@@ -22,6 +23,7 @@
 set -u
 
 setup_sql=/replicator/node_modules/jinaga-server/setup.sql
+grant_sql=/replicator/node_modules/jinaga-server/grant.sql
 export JINAGA_DATABASE_SETUP_MARKER=/tmp/jinaga-database-setup
 
 # A restarted container keeps its filesystem, so clear the previous run's
@@ -99,23 +101,18 @@ setup_database() {
       fi
       sleep 1
     done
-    echo "Database setup: applying $setup_sql to $APP_DATABASE."
+    echo "Database setup: applying $setup_sql and grant.sql to $APP_DATABASE."
     # Notices report each guarded step that had nothing to do, such as an
     # extension that already exists, which on every start is noise.
     #
-    # The application user's grants are made by the keystore image's init
-    # script, which predates the content table, and only on an empty data
-    # folder. So the grant on content is made here, where it also reaches a data
-    # folder written by an earlier release. It is idempotent.
-    if PGOPTIONS="-c client_min_messages=warning" psql -v ON_ERROR_STOP=1 -q -X \
-        -U "${POSTGRES_USER:-postgres}" -d "$APP_DATABASE" -f "$setup_sql" &&
-       PGOPTIONS="-c client_min_messages=warning" psql -v ON_ERROR_STOP=1 -q -X \
+    # The grants come from the package, not from a list kept here, so a release
+    # that adds a table or a function brings its own.
+    if PGOPTIONS="-c client_min_messages=warning" psql -v ON_ERROR_STOP=1 -q -X -1 \
         -v app_user="$APP_USERNAME" \
-        -U "${POSTGRES_USER:-postgres}" -d "$APP_DATABASE" -f - \
-        <<<'GRANT SELECT, INSERT ON TABLE public.content TO :app_user;'; then
+        -U "${POSTGRES_USER:-postgres}" -d "$APP_DATABASE" -f "$setup_sql" -f "$grant_sql"; then
       echo "Database setup: complete."
     else
-      echo "Database setup: FAILED. The replicator will start with the schema as it is." >&2
+      echo "Database setup: FAILED, and the schema is unchanged. Fix the cause above and restart the container." >&2
       outcome=failed
     fi
   fi

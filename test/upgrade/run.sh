@@ -1,11 +1,12 @@
 #!/bin/bash
 # Upgrade and feature harness for a replicator release.
 #
-#   test/upgrade/run.sh [upgrade] [fresh] [rollback] [probes] [mesh] [metrics]
+#   test/upgrade/run.sh [release] [upgrade] [fresh] [rollback] [probes] [mesh] [metrics]
 #
 # With no arguments every section runs. IMAGE_OLD is the release being upgraded
 # from (default jinaga/jinaga-replicator:3.8.1) and IMAGE_NEW the candidate
-# (default jinaga-replicator:rc, from build-rc.sh). Both run for PLATFORM, the
+# (default jinaga-replicator:rc, from build-rc.sh). The release section upgrades
+# from IMAGE_PREVIOUS instead, by default the version in package.json. All run for PLATFORM, the
 # host's own architecture by default, because a PostgreSQL data folder is not
 # portable between architectures. Work files go to WORK (test/upgrade/.work).
 set -uo pipefail
@@ -13,7 +14,7 @@ cd "$(dirname "$0")"
 source ./common.sh
 
 sections=("$@")
-[ ${#sections[@]} -eq 0 ] && sections=(upgrade fresh rollback probes mesh metrics)
+[ ${#sections[@]} -eq 0 ] && sections=(release upgrade fresh rollback probes mesh metrics)
 failures=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; failures=$((failures + 1)); }
@@ -122,16 +123,16 @@ fresh() {
   expect "a fresh database writes no inverted edge" test "$(inversions jr-fresh)" = 0
   expect "a fresh database logs no constraint warning" bash -c "! docker logs jr-fresh 2>&1 | grep -q ck_edge_successor_after_predecessor"
   start jr-skip "$IMAGE_NEW" open 18082 - -e JINAGA_SKIP_DATABASE_SETUP=true
-  expect "JINAGA_SKIP_DATABASE_SETUP=true starts without setup" wait_ready 18082
-  expect "and says it skipped" bash -c "docker logs jr-skip 2>&1 | grep -q 'Database setup: skipped'"
+  expect "with JINAGA_SKIP_DATABASE_SETUP=true it waits for a schema it can use" ready_reason 18082 "database not ready"
+  expect "and says it skipped the setup" bash -c "docker logs jr-skip 2>&1 | grep -q 'Database setup: skipped'"
   docker rm -f jr-fresh jr-skip >/dev/null
 
   if [ -d "$WORK/golden" ]; then
-    # A setup that fails must not keep the replicator down: 3.x's schema
-    # serves correctly. Point setup at a database that does not exist.
+    # A setup that fails must keep the replicator down: on 3.x's schema every
+    # save fails. Point setup at a database that does not exist.
     rm -rf "$WORK/failing" && cp -a "$WORK/golden" "$WORK/failing"
     start jr-failing "$IMAGE_NEW" open 18084 "$WORK/failing" -e APP_DATABASE=missing
-    expect "a failed setup still lets the replicator start" wait_ready 18084
+    expect "a failed setup keeps the replicator from serving" ready_reason 18084 "initialization failed"
     expect "and logs that setup failed" bash -c "docker logs jr-failing 2>&1 | grep -q 'Database setup: FAILED'"
     docker rm -f jr-failing >/dev/null
   fi
@@ -313,6 +314,122 @@ metrics() {
   heading "Metrics: OpenTelemetryTracer.metric reuses its instruments"
   (cd ../.. && npm run build --silent) && node metrics.mjs | tee "$WORK/metrics.out"
   failures=$((failures + $(grep -c '^FAIL' "$WORK/metrics.out")))
+}
+
+saves() { grep -q '^201' <<<"$(node seed.mjs forward "http://localhost:$1/jinaga")"; }
+# start_on VOLUME NAME IMAGE PORT [docker run args...]
+start_on() {
+  local volume=$1 name=$2 image=$3 port=$4; shift 4
+  start "$name" "$image" open "$port" - -v "$volume:/var/lib/postgresql/data" "$@"
+}
+# ready_reason PORT REASON: /ready comes to report REASON within a minute.
+ready_reason() {
+  for _ in $(seq 1 120); do
+    curl -s "localhost:$1/ready" | grep -q "\"$2\"" && return 0
+    sleep 0.5
+  done
+  curl -s "localhost:$1/ready"; return 1
+}
+
+release() {
+  heading "Release: upgrade a data folder written by $IMAGE_PREVIOUS to $IMAGE_NEW"
+  # Named volumes rather than folders under WORK, so that this section, which
+  # CI runs, leaves no files owned by the container's user.
+  local volumes=(jr-release jr-release-failing jr-release-external jr-release-own)
+  docker rm -f jr-release jr-failing jr-external jr-client >/dev/null 2>&1
+  docker volume rm "${volumes[@]}" >/dev/null 2>&1
+  start_on jr-release jr-release "$IMAGE_PREVIOUS" 18085
+  wait_ready 18085 >/dev/null || { fail "$IMAGE_PREVIOUS started"; return; }
+  node seed.mjs seed http://localhost:18085/jinaga || fail "seeding"
+  snapshot jr-release > "$WORK/release.facts"
+  edges jr-release > "$WORK/release.edges"
+  feeds_of 18085 > "$WORK/release.feeds"
+  expect "the baseline holds facts, edges and feeds" \
+    test -s "$WORK/release.facts" -a -s "$WORK/release.edges" -a -s "$WORK/release.feeds"
+  stop jr-release >/dev/null
+
+  start_on jr-release jr-release "$IMAGE_NEW" 18085
+  expect "the upgraded replicator becomes ready" wait_ready 18085
+  expect "start.sh upgraded the schema" bash -c "docker logs jr-release 2>&1 | grep -q 'Database setup: complete.'"
+  expect "every fact is unchanged" cmp -s "$WORK/release.facts" <(snapshot jr-release)
+  expect "every predecessor is unchanged" cmp -s "$WORK/release.edges" <(edges jr-release)
+  expect "every feed returns the same facts" cmp -s "$WORK/release.feeds" <(feeds_of 18085)
+  expect "a client can save" saves 18085
+  docker cp -q purge.cjs jr-release:/tmp/purge.cjs
+  expect "the replicator's user can purge" docker exec jr-release node /tmp/purge.cjs
+  docker restart jr-release >/dev/null
+  expect "a second start becomes ready" wait_ready 18085
+  expect "and a client can still save" saves 18085
+  expect "no FATAL or ERROR lines from PostgreSQL" bash -c "! docker logs jr-release 2>&1 | grep -E '(FATAL|ERROR):'"
+  expect "the feed log is off by default" test "$(psql_in jr-release "select count(*) from feed_log_instance")" = 0
+  feeds_of 18085 > "$WORK/release.feeds.unlogged"
+  stop jr-release >/dev/null
+
+  start_on jr-release jr-release "$IMAGE_NEW" 18085 -e JINAGA_FEED_LOG=true
+  expect "with JINAGA_FEED_LOG=true the replicator becomes ready" wait_ready 18085
+  # Read every feed until reading has repaid the cost of a log.
+  local logged=0
+  for _ in $(seq 1 40); do
+    feeds_of 18085 >/dev/null
+    logged=$(psql_in jr-release "select count(*) from feed_log_instance where state = 'ready'")
+    [ "$logged" -gt 0 ] && break
+  done
+  expect "feeds that are read often get a log ($logged)" test "$logged" -gt 0
+  expect "every feed returns the same facts from the log" cmp -s "$WORK/release.feeds.unlogged" <(feeds_of 18085)
+  expect "and a client can save" saves 18085
+  expect "no FATAL or ERROR lines from PostgreSQL" bash -c "! docker logs jr-release 2>&1 | grep -E '(FATAL|ERROR):'"
+  stop jr-release >/dev/null
+
+  start_on jr-release jr-release "$IMAGE_PREVIOUS" 18085
+  expect "rolled back, $IMAGE_PREVIOUS becomes ready on the upgraded folder" wait_ready 18085
+  expect "and a client can save" saves 18085
+  docker rm -f jr-release >/dev/null
+
+  heading "Release: feed log settings that are refused"
+  start jr-release "$IMAGE_NEW" open 18085 - -e JINAGA_FEED_LOG=yes
+  expect "JINAGA_FEED_LOG=yes fails initialization" ready_reason 18085 "initialization failed"
+  start jr-release "$IMAGE_NEW" open 18085 - -e JINAGA_FEED_LOG=true -e JINAGA_POLICIES_WATCH=true
+  expect "and so does the feed log with policy reloading" ready_reason 18085 "initialization failed"
+  docker rm -f jr-release >/dev/null
+
+  heading "Release: a schema upgrade that fails"
+  # Point setup at a database that does not exist. An empty data folder would
+  # create it, so start from a folder the previous release wrote.
+  start_on jr-release-failing jr-failing "$IMAGE_PREVIOUS" 18084
+  wait_ready 18084 >/dev/null; stop jr-failing >/dev/null
+  start_on jr-release-failing jr-failing "$IMAGE_NEW" 18084 -e APP_DATABASE=missing
+  expect "the replicator reports that initialization failed" ready_reason 18084 "initialization failed"
+  expect "and logs that setup failed" bash -c "docker logs jr-failing 2>&1 | grep -q 'Database setup: FAILED'"
+  docker rm -f jr-failing >/dev/null
+
+  heading "Release: an external database on the schema of $IMAGE_PREVIOUS"
+  start_on jr-release-external jr-external "$IMAGE_PREVIOUS" 18086 \
+    -e JINAGA_POSTGRES_LISTEN_ADDRESSES='*' -e POSTGRES_PASSWORD=harness-super -e APP_PASSWORD=harness-app
+  wait_ready 18086 >/dev/null
+  docker stop jr-external >/dev/null
+  start_on jr-release-own jr-client "$IMAGE_NEW" 18087 \
+    -e JINAGA_POSTGRESQL=postgresql://repl:harness-app@jr-external:5432/replicator
+  expect "while it is down, the replicator is not ready" ready_reason 18087 "database not ready"
+  docker start jr-external >/dev/null; wait_ready 18086 >/dev/null
+  # The README's procedure for an external database.
+  local file; mkdir -p "$WORK/scripts"
+  for file in setup.sql grant.sql; do
+    docker cp -q "jr-client:/replicator/node_modules/jinaga-server/$file" "$WORK/scripts/$file"
+    docker cp -q "$WORK/scripts/$file" "jr-external:/tmp/$file"
+  done
+  # Only a release from before jinaga-server 4.1 lacks the save function. Once
+  # the previous release has it, there is nothing here to wait for.
+  if [ "$(psql_in jr-external "select to_regproc('public.jinaga_insert_under_save_lock') is null")" = t ]; then
+    sleep 7
+    expect "before the upgrade, the replicator is not ready" ready_reason 18087 "database not ready"
+    expect "and logs what the database lacks" bash -c "docker logs jr-client 2>&1 | grep -q 'This database is not set up for this version'"
+  fi
+  expect "the documented commands upgrade it" docker exec jr-external psql -q -X -1 -v ON_ERROR_STOP=1 \
+    -v app_user=repl -U postgres -d replicator -f /tmp/setup.sql -f /tmp/grant.sql
+  expect "the replicator becomes ready without a restart" wait_ready 18087
+  expect "and a client can save" saves 18087
+  docker rm -f jr-external jr-client >/dev/null
+  docker volume rm "${volumes[@]}" >/dev/null
 }
 
 for s in "${sections[@]}"; do "$s"; done
