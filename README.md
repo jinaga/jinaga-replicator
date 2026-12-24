@@ -364,7 +364,7 @@ Content-Type: application/json
 { "status": "ready" }
 ```
 
-Not ready — the `reason` distinguishes four cases. While the container is upgrading the database schema, which on a large data folder can take a while (see [Upgrading from 3.x to 4.0](#upgrading-from-3x-to-40)):
+Not ready — the `reason` distinguishes five cases. While the container is upgrading the database schema, which on a large data folder can take a while (see [Database upgrades](#database-upgrades)):
 
 ```
 HTTP/1.1 503 Service Unavailable
@@ -382,7 +382,16 @@ Content-Type: application/json
 { "status": "not ready", "reason": "initializing" }
 ```
 
-When initialization failed and will not be retried — a malformed `.policy` or `.provider` file, a missing configuration directory, an unusable PostgreSQL connection string, an invalid `LOG_LEVEL`, `JINAGA_MAX_SAVE_LINE_BYTES` or `POSTGRES_*` pool variable, or a specification that the parser refuses. The replicator will stay in this state until it is reconfigured and restarted; the cause is written to the container log:
+While the replicator waits for a database it can use. Either PostgreSQL does not answer, or the database lacks something this version needs, such as an external database that has not been upgraded. The container log says which. The replicator checks again every 5 seconds, and starts serving without a restart once the database is ready:
+
+```
+HTTP/1.1 503 Service Unavailable
+Content-Type: application/json
+
+{ "status": "not ready", "reason": "database not ready" }
+```
+
+When initialization failed and will not be retried — a failed upgrade of the image's database, a malformed `.policy` or `.provider` file, a missing configuration directory, an unusable PostgreSQL connection string, an invalid `LOG_LEVEL`, `JINAGA_MAX_SAVE_LINE_BYTES`, `JINAGA_FEED_LOG` or `POSTGRES_*` pool variable, or a specification that the parser refuses. The replicator will stay in this state until it is reconfigured and restarted; the cause is written to the container log:
 
 ```
 HTTP/1.1 503 Service Unavailable
@@ -438,6 +447,49 @@ readinessProbe:
   initialDelaySeconds: 5
   periodSeconds: 10
 ```
+
+## Database upgrades
+
+A new version of the replicator may need a newer database schema. The container upgrades the image's own database each time it starts, so an upgrade is: stop the old container, and start the new image with the same data folder.
+
+- **Keep the data folder in a named volume or a host folder,** mounted at `/var/lib/postgresql/data`. Without one, a new container starts with an empty database.
+- **Back it up first.** Stop the container and copy the data folder.
+- **Wait for `/ready`.** It reports `database setup` during the upgrade. On a large database, the first start of a new version can take longer.
+
+```bash
+docker stop my-replicator && docker rm my-replicator
+docker run -d --name my-replicator -p 8080:8080 \
+  -v my-replicator-data:/var/lib/postgresql/data \
+  jinaga/jinaga-replicator:<new version>
+```
+
+The upgrade applies `jinaga-server`'s `setup.sql` and `grant.sql` in one transaction. Running it again changes nothing. If it fails, the schema stays as it was, the cause is in the container log, and `/ready` answers `initialization failed`. The replicator does not serve in that state, because a newer version may refuse every save on an older schema. Fix the cause and restart the container.
+
+### External databases
+
+If `JINAGA_POSTGRESQL` names another server, the container cannot upgrade it. `/ready` answers `database not ready` until you do. Take both scripts from the image you are upgrading to, and run them as the owner of the tables:
+
+```bash
+docker cp my-replicator:/replicator/node_modules/jinaga-server/setup.sql .
+docker cp my-replicator:/replicator/node_modules/jinaga-server/grant.sql .
+psql "<owner's connection string>" -1 -v ON_ERROR_STOP=1 \
+  -v app_user=<the replicator's database user> -f setup.sql -f grant.sql
+```
+
+The replicator starts serving within a few seconds, without a restart.
+
+## Upgrading from 4.1 to 4.2
+
+Version 4.2 upgrades `jinaga-server` to 4.1, which adds to the database schema.
+
+- **The image's own database is upgraded on start.** See [Database upgrades](#database-upgrades).
+- **Upgrade an external database yourself,** with the commands in [External databases](#external-databases). Until then the replicator reports `database not ready`.
+- **A failed schema upgrade now keeps the replicator from serving.** Before, it started with the old schema. On this version every save would then fail.
+- **`JINAGA_SKIP_DATABASE_SETUP` needs both scripts.** If you set it, run `setup.sql` and `grant.sql` yourself.
+- **A signature that does not verify is answered `400`,** not `403`.
+- **A feed log is available,** and off by default. See [Feed log](#feed-log).
+
+To roll back, start the 4.1 image on the same data folder. It serves and saves on the upgraded schema.
 
 ## Upgrading from 4.0 to 4.1
 
@@ -499,11 +551,11 @@ Do not run a 3.x replicator and a 4.0 replicator against the same database at th
 Start the 4.0 image with the same mounts and environment. On start, the container brings PostgreSQL up and applies `jinaga-server`'s `setup.sql` before the replicator opens the database. `/health` answers throughout, and `/ready` reports `database setup` until it is done. The log shows:
 
 ```
-Database setup: applying /replicator/node_modules/jinaga-server/setup.sql to replicator.
+Database setup: applying /replicator/node_modules/jinaga-server/setup.sql and grant.sql to replicator.
 Database setup: complete.
 ```
 
-The setup runs on every start, and does nothing once the schema is up to date. The first time, it adds the edge-order constraint, which takes an exclusive lock on the `edge` table while it scans it, so the first start on a large data folder takes longer. If it fails, the error is logged, and the replicator starts anyway with the schema as it was, since 3.x's schema serves correctly.
+The setup runs on every start, and does nothing once the schema is up to date. The first time, it adds the edge-order constraint, which takes an exclusive lock on the `edge` table while it scans it, so the first start on a large data folder takes longer. If it fails, see [Database upgrades](#database-upgrades).
 
 A database created by 4.0 starts with the constraint in force. A database written by 3.x may log this warning when the first feed is read:
 
@@ -513,7 +565,7 @@ The public.edge constraint ck_edge_successor_after_predecessor is not validated,
 
 The replicator serves correctly in this state. Repair the order when you can schedule it.
 
-If your replicator uses an external database (`JINAGA_POSTGRESQL` names another server), the container cannot upgrade it. Copy `setup.sql` out of the image with `docker cp my-replicator:/replicator/node_modules/jinaga-server/setup.sql .`, and run it with `psql -v ON_ERROR_STOP=1 -f setup.sql` as the owner of the tables.
+If your replicator uses an external database (`JINAGA_POSTGRESQL` names another server), the container cannot upgrade it. See [External databases](#external-databases).
 
 ### Repair the edge order
 
@@ -576,9 +628,28 @@ The Jinaga Replicator can be configured using environment variables. Below are t
 - `JINAGA_MAX_SAVE_LINE_BYTES`: The largest line, in bytes, that a `POST /jinaga/save` in the graph format (`application/x-jinaga-graph-v1`, which the Jinaga client uses) may carry. A line holds one fact's fields, a public key or a signature, so in effect this is the largest fact the replicator accepts. A request with a longer line is refused with `413 Payload Too Large`, and nothing in it is saved. Default is `1048576` (1 MiB). Must be a whole number of at least `1`; any other value fails initialization.
 
   The default is lower than `jinaga-server`'s own (16 MiB) on purpose. Facts are replicated to every node and client they are shared with and can never be changed, so large content belongs in a content store, with only its hash in a fact. A request over 1 MB is already refused by nginx's default `client_max_body_size`, and the Jinaga client sizes its save batches to stay under it, so a larger fact would not reach most replicators anyway. A smaller limit also bounds the memory a single request can hold before it is refused. If your application does store larger facts, raise the limit, and set the same value on every replicator in the mesh: a fact that one node accepts and another refuses stays queued on the node that accepted it.
-- `JINAGA_SKIP_DATABASE_SETUP`: Set to `true` to start without applying the database schema upgrade described in [Upgrading from 3.x to 4.0](#upgrading-from-3x-to-40). Default is `false`. Use it only if you apply `setup.sql` yourself, for example in a maintenance window on a very large database. The upgrade also grants the application user access to the `content` table, so if you skip it, run `GRANT SELECT, INSERT ON TABLE public.content TO <application user>;` yourself.
+- `JINAGA_FEED_LOG`: Set to `true` to serve frequently read feeds from a feed log. Default is `false`. Any other value fails initialization. See [Feed log](#feed-log).
+- `JINAGA_SKIP_DATABASE_SETUP`: Set to `true` to start without applying the database schema upgrade described in [Database upgrades](#database-upgrades). Default is `false`. Use it only if you run `setup.sql` and `grant.sql` yourself, for example in a maintenance window on a very large database. Until both have run, `/ready` answers `database not ready`.
 - `OTEL_EXPORTER_OTLP_ENDPOINT`: The OpenTelemetry OTLP endpoint accepting gRPC. If not set, OpenTelemetry will not be enabled.
 - `OTEL_SERVICE_NAME`: The OpenTelemetry service name. Default is `jinaga-replicator`.
+
+### Feed log
+
+By default, each read of a feed runs a query over the facts. With `JINAGA_FEED_LOG=true`, the replicator keeps a log in PostgreSQL for each feed that is read often enough to repay the cost of keeping it, and serves that feed from its log. Clients see the same results.
+
+Before you turn it on:
+
+- **Writes cost more,** because each save also updates the logs it affects. Measure with your own load.
+- **Only one replicator may use the database.** Two replicators with the feed log on refuse each other's saves. This matters when several replicators share an external database, and during a rolling deployment.
+- **It does not work with `JINAGA_POLICIES_WATCH=true`.** A reload briefly runs two servers. With both set, `/ready` answers `initialization failed`.
+
+You can turn it off again at any time by restarting without the variable.
+
+If you turn the feed log on, roll back to a version before 4.2, and purge facts there, the old log still holds the purged facts. Clear its mark before you start 4.2 or later with the feed log on again. The replicator then rebuilds its logs from the facts:
+
+```bash
+docker exec my-replicator psql -U postgres -d replicator -c "UPDATE feed_log_mark SET high = NULL"
+```
 
 ### Database access
 

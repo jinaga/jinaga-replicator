@@ -15,6 +15,7 @@ import { Pool } from "pg";
 let ready = false;
 let initializationFailed = false;
 let waitingForDatabaseSetup = false;
+let waitingForDatabase = false;
 let healthPool: Pool | null = null;
 
 export function initializeHealthCheck(connectionString: string): void {
@@ -52,11 +53,20 @@ export function setWaitingForDatabaseSetup(value: boolean): void {
   waitingForDatabaseSetup = value;
 }
 
+// Records that initialization is waiting for a database that jinaga-server can
+// use: one that answers, with the schema and grants this version needs.
+export function setWaitingForDatabase(value: boolean): void {
+  waitingForDatabase = value;
+}
+
 // The reason reported while the replicator is not yet serving. Shared with the
 // /jinaga gate so a request to a real route gets the same diagnosis as a probe.
 export function notReadyReason(): string {
   if (initializationFailed) {
     return "initialization failed";
+  }
+  if (waitingForDatabase) {
+    return "database not ready";
   }
   return waitingForDatabaseSetup ? "database setup" : "initializing";
 }

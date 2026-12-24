@@ -70,3 +70,34 @@ jobs:
             jinaga/jinaga-replicator=oci-layout:///tmp/replicator-oci@${{ steps.build.outputs.digest }}
           push: false
           tags: jinaga/jinaga-replicator-no-security-policies:latest
+
+  upgrade:
+
+    # Upgrade a data folder written by the latest release to an image built from
+    # this pull request, then save and purge. Building the image does not show
+    # that a jinaga-server upgrade works with an existing database.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+      -
+        name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      -
+        name: Install dependencies
+        run: npm ci
+      -
+        name: Build the candidate image
+        run: test/upgrade/build-rc.sh
+      -
+        name: Upgrade from the latest release
+        run: test/upgrade/run.sh release
+      -
+        name: Container logs
+        if: failure()
+        run: for c in $(docker ps -aq --filter name=jr-); do docker inspect "$c" --format '=== {{.Name}}'; docker logs "$c" 2>&1 | tail -60; done

@@ -4,6 +4,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # moves the local jinaga/jinaga-replicator:3.8.1 tag that other stacks run.
 IMAGE_OLD="${IMAGE_OLD:-jinaga/jinaga-replicator@sha256:e36bbfbe85741f265e9d73e1ef92fc9fe40e754a3bdf82f92ac8a5d87aff7908}"
 IMAGE_NEW="${IMAGE_NEW:-jinaga-replicator:rc}"
+# The latest release: the version in package.json until the Release workflow
+# bumps it.
+IMAGE_PREVIOUS="${IMAGE_PREVIOUS:-jinaga/jinaga-replicator:$(node -p "require('$here/../../package.json').version")}"
 PLATFORM="${PLATFORM:-linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')}"
 WORK="${WORK:-$here/.work}"
 NET=jr-upgrade
