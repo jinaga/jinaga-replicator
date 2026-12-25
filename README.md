@@ -219,7 +219,9 @@ content {
 
 Every declared type needs an authorization rule, because a fact nobody may create can carry no object. A policy that declares one without a rule fails initialization.
 
-A client uploads an object with `PUT /jinaga/content/{factType}/{factHash}`, after the fact is saved. The replicator checks the bytes against the hash in the fact, the declared size and the declared media type, and stores them. Uploading the same object again is answered without storing it twice. A read route is not part of this release.
+A client uploads an object with `PUT /jinaga/content/{factType}/{factHash}`, after the fact is saved. The replicator checks the bytes against the hash in the fact, the declared size and the declared media type, and stores them. Uploading the same object again is answered without storing it twice.
+
+A reader downloads the object with `POST /jinaga/content/{factType}/{factHash}/read`. The body is `text/plain`: a specification, with its starting facts, that leads to the fact, in the same format as a request to `/feeds`. The replicator returns the object if the distribution rules share that specification with the reader and its results include the fact. A single byte `Range` is supported. Otherwise it answers `400` for a specification it cannot use, `401` for an anonymous reader whom a login might allow, `403` for a reader whom the rules refuse, and `404` when no object is stored for the fact. Each refusal is logged at `warn`.
 
 The routes are mounted when the policy has a `content` section and `JINAGA_CONTENT` names a directory. The image sets `JINAGA_CONTENT=/var/lib/replicator/content` and declares it a volume, so mount a volume there to keep the objects. The object store publishes with hard links, so the volume must be on a filesystem that supports them. A local Docker volume does; some network mounts do not. Unset or empty `JINAGA_CONTENT` leaves the content routes off, and a policy's `content` section then has no effect. A policy reload rebuilds the routes from the new declarations.
 
@@ -477,6 +479,17 @@ psql "<owner's connection string>" -1 -v ON_ERROR_STOP=1 \
 ```
 
 The replicator starts serving within a few seconds, without a restart.
+
+## Upgrading from 4.2 to 4.3
+
+Version 4.3 upgrades `jinaga` to 7.0.2 and `jinaga-server` to 4.2. The database schema does not change. Check these before you upgrade:
+
+- **`POST /jinaga/read` refuses a very large result.** If any one statement of a read returns more than 100,000 rows, the read is answered `413`. Nothing is truncated. Narrow the specification or read it as a feed. The replicator has no setting for this limit. Feeds and saves are not limited.
+- **An anonymous `/read` that a login might allow is answered `401`,** not `403`. A logged-in reader whom the rules refuse still gets `403`.
+- **A `Jinaga.User` or `Jinaga.Device` fact stands for its key only if the key is all it holds.** An authorization rule no longer admits a caller through a fact that has another field or a predecessor. Facts returned by `login()` already have the right shape.
+- **A policy with a `content` section now serves downloads too.** The route is mounted wherever uploads already were, and the distribution rules decide who can download. See [Content](#content).
+
+To roll back, start the 4.2 image on the same data folder.
 
 ## Upgrading from 4.1 to 4.2
 
