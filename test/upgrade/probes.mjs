@@ -282,6 +282,57 @@ let r: H.Root = { name: "given-only-${run}" }
       : "C5 under maxBytes 16, a 20-byte object is refused (and not as a missing fact)",
       expectStored ? response.status === 201 : (response.status >= 400 && !/fact_missing/.test(response.text)),
       short(response));
+  },
+
+  // #85: a replicator without allow-anonymous. The fixture has no security
+  // policies, so a request that gets past authentication is served with a 200.
+  async closed() {
+    const text = `let c: H.Company = { name: "closed-${run}" }\n(c: H.Company) { } => c.name`;
+    const readWith = authorization => request(`${base}/read`, { contentType: "text/plain", body: text, authorization });
+
+    const none = await readWith(undefined);
+    check("A1 control: with no Authorization header, a read is answered 401 No token",
+      none.status === 401 && none.text === "No token", short(none));
+    for (const [authorization, reason] of [
+      ["Basic dXNlcjpwYXNz", "No token"],
+      ["Token abc", "No token"],
+      ["Bearerabc", "No token"],
+      ["", "No token"],
+      ["Bearer", "Invalid token"]
+    ]) {
+      const r = await readWith(authorization);
+      check(`A2 "${authorization}" is answered 401 ${reason}`, r.status === 401 && r.text === reason, short(r));
+    }
+
+    const sub = `closed-${run}`;
+    const valid = token(sub);
+    const canonical = await request(`${base}/login`, { method: "GET", authorization: `Bearer ${valid}` });
+    check("A3 control: Bearer <token> logs in", canonical.status === 200 && !!canonical.json?.userFact, short(canonical));
+    for (const scheme of ["bearer ", "BEARER ", "Bearer  "]) {
+      const r = await request(`${base}/login`, { method: "GET", authorization: `${scheme}${valid}` });
+      check(`A3 "${scheme}<token>" logs in as the same user`, r.status === 200 && !!r.json?.userFact
+        && JSON.stringify(r.json.userFact) === JSON.stringify(canonical.json?.userFact), short(r));
+    }
+
+    const forged = await readWith(`bearer ${valid.slice(0, valid.lastIndexOf("."))}.AAAA`);
+    check("A4 a lowercase scheme does not skip the signature check",
+      forged.status === 401 && forged.text === "Invalid signature", short(forged));
+
+    const preflight = await request(`${base}/read`, { method: "OPTIONS" });
+    check("A5 OPTIONS needs no authentication", preflight.status < 300, short(preflight));
+  },
+
+  // #85: with allow-anonymous, no header is anonymous, and a header that is not
+  // a bearer credential is still refused.
+  async anonymous() {
+    const text = `let c: H.Company = { name: "anonymous-${run}" }\n(c: H.Company) { } => c.name`;
+    const readWith = authorization => request(`${base}/read`, { contentType: "text/plain", body: text, authorization });
+    const none = await readWith(undefined);
+    check("A6 control: with no Authorization header, a read is served", none.status === 200, short(none));
+    for (const authorization of ["Basic dXNlcjpwYXNz", "Token abc", "", "Bearer"]) {
+      const r = await readWith(authorization);
+      check(`A6 "${authorization}" is answered 401`, r.status === 401, short(r));
+    }
   }
 };
 

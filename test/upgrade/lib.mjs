@@ -18,15 +18,18 @@ export function token(sub, name = sub) {
   return `${head}.${body}.${sig}`;
 }
 
-function headers(auth, contentType) {
+// `auth` is a token, sent as a bearer credential. `authorization` is the whole
+// header value, for a test that needs another scheme or spelling.
+function headers(auth, contentType, authorization) {
   const h = {};
   if (contentType) h["Content-Type"] = contentType;
   if (auth) h["Authorization"] = `Bearer ${auth}`;
+  if (authorization !== undefined) h["Authorization"] = authorization;
   return h;
 }
 
-export async function request(url, { method = "POST", body, contentType, auth, accept } = {}) {
-  const h = headers(auth, contentType);
+export async function request(url, { method = "POST", body, contentType, auth, authorization, accept } = {}) {
+  const h = headers(auth, contentType, authorization);
   if (accept) h["Accept"] = accept;
   const res = await fetch(url, { method, headers: h, body });
   const text = await res.text();
