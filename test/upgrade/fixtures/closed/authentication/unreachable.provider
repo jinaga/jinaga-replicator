@@ -1,0 +1,6 @@
+{
+    "provider": "unreachable",
+    "issuer": "unreachable",
+    "audience": "replicator",
+    "jwks_uri": "http://127.0.0.1:9/jwks.json"
+}
