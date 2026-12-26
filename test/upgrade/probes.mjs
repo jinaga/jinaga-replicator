@@ -403,8 +403,9 @@ let r: H.Root = { name: "given-only-${run}" }
         { headers: { Accept: "application/x-jinaga-feed-stream" }, signal: abort.signal });
       for await (const chunk of stream.body) {
         received += Buffer.from(chunk).toString();
-        // A page ends in a blank line too, so only one that arrives alone counts.
-        if (/^\s+$/.test(Buffer.from(chunk).toString()) && Date.now() - started > 20000) {
+        // Every page ends in exactly two newlines, so a third in a row is the
+        // blank line of an idle stream, however the bytes are split into chunks.
+        if (received.includes("\n\n\n")) {
           blankAfter = Date.now() - started;
           break;
         }
