@@ -191,7 +191,8 @@ probes() {
       fi
       docker rm -f jr-probe >/dev/null
     done
-    for spec in "shapes open" "lineLimit open" "batch batch" "feeds feeds" "givenOnly given-only" "content content"; do
+    for spec in "shapes open" "lineLimit open" "batch batch" "feeds feeds" "givenOnly given-only" "content content" \
+        "closed closed" "anonymous open"; do
       read -r group fixture <<<"$spec"
       start jr-probe "$img" $fixture 18090 -
       if wait_ready 18090 >/dev/null; then

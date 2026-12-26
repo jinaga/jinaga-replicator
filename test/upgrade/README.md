@@ -37,6 +37,6 @@ Containers are named `jr-*` and use ports 18080–18095.
   - the container stops cleanly.
 - **fresh.** A new data folder gets the constraint in force. `JINAGA_SKIP_DATABASE_SETUP` skips the setup, and the replicator then waits for a schema it can use. A failed setup keeps it from serving.
 - **rollback.** `IMAGE_OLD` on the upgraded folder: reads, client saves, and dropping the constraint.
-- **probes.** HTTP probes (`probes.mjs`) against each image, using the fixtures in `fixtures/`. They cover refused specifications, specification shapes, the save line limit, batch authorization, the repaired share rules, and a share rule whose condition joins only a given (`given-only`). Against `IMAGE_OLD` they print `INFO` lines, so the output shows what changed.
+- **probes.** HTTP probes (`probes.mjs`) against each image, using the fixtures in `fixtures/`. They cover refused specifications, specification shapes, the save line limit, batch authorization, the repaired share rules, a share rule whose condition joins only a given (`given-only`), and `Authorization` headers that are not bearer credentials (`closed`, `open`). Against `IMAGE_OLD` they print `INFO` lines, so the output shows what changed.
 - **mesh.** A downstream replicator subscribing to an upstream one, a subscription whose condition joins only its given (`given-only`), an upstream stub (`stub.mjs`) that reports a feed decision this client does not know, and whether saved facts are pushed upstream.
 - **metrics.** `OpenTelemetryTracer.metric` against an in-memory exporter.

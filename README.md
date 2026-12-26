@@ -124,14 +124,16 @@ touch /var/lib/replicator/authentication/allow-anonymous
 
 A user will be permitted to access the replicator without a bearer token if the `allow-anonymous` file is present. Authorization and distribution rules will still apply. The user will only be able to write facts with the `any` authorization rule, and can only read feeds shared with `everyone`.
 
+Anonymous access applies only to a request with no `Authorization` header. A request whose header is present but is not a valid bearer credential is answered `401`, whether or not the marker file is present. If a proxy in front of the replicator uses another scheme, such as Basic authentication, configure it to remove the header before it forwards the request.
+
 ### Authentication Responses
 
 A rejected request distinguishes a problem with the token from a problem on the replicator's side, so that a client knows whether to re-authenticate or to retry.
 
 | Status | Body | Meaning |
 |---|---|---|
-| `401 Unauthorized` | `No token` | No bearer token was presented, and anonymous access is not allowed. |
-| `401 Unauthorized` | `Invalid token`, `Invalid subject`, `Invalid issuer`, `Invalid audience` | The token is malformed, or its claims match no configured provider. |
+| `401 Unauthorized` | `No token` | No `Authorization` header was sent, and anonymous access is not allowed. Or the header is not a bearer credential, such as `Basic …`. |
+| `401 Unauthorized` | `Invalid token`, `Invalid subject`, `Invalid issuer`, `Invalid audience` | The token is missing after `Bearer` or malformed, or its claims match no configured provider. |
 | `401 Unauthorized` | `Invalid signature` | The signature did not verify, or no configured provider publishes the token's `kid`. |
 | `503 Service Unavailable` | `Authentication provider unavailable` | A `jwks_uri` endpoint could not be reached, so the token could be neither proven nor disproven. |
 

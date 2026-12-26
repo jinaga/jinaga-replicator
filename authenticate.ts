@@ -27,6 +27,11 @@ function isPemKey(key: string): boolean {
     return /-----BEGIN (?:[A-Z0-9]+ )*(?:PUBLIC KEY|CERTIFICATE)-----/.test(key);
 }
 
+// The scheme is case-insensitive (RFC 9110 §11.1) and is separated from the token
+// by one or more spaces (§11.4). The token is optional here so that a bare
+// "Bearer" is answered as a malformed token rather than as another scheme.
+const BEARER_CREDENTIAL = /^Bearer(?: +(.*))?$/i;
+
 // Send an authentication failure. Express infers text/html from res.send of a
 // string, which labels a diagnostic as markup, so the type is set explicitly and
 // sniffing is disabled — the same treatment jinaga-server 3.7.5 gave its own
@@ -77,86 +82,93 @@ export function authenticate(configs: AuthenticationConfiguration[], allowAnonym
                 return;
             }
             const authorization = req.headers.authorization;
-            if (authorization) {
-                const match = authorization.match(/^Bearer (.*)$/);
-                if (match) {
-                    const token = match[1];
-                    const decoded = decode(token, { complete: true });
-                    const payload = decoded?.payload;
-                    if (!decoded || !payload || typeof payload !== "object") {
-                        sendAuthenticationError(res, 401, "Invalid token");
-                        Trace.warn(`Invalid token: ${payload}`);
+            // Any header that is present must be a bearer credential, even where
+            // anonymous access is allowed: falling through would serve a request
+            // whose credential was never checked, as if it carried none.
+            if (authorization !== undefined) {
+                const match = authorization.match(BEARER_CREDENTIAL);
+                if (!match) {
+                    // The header may hold a password, so it is not logged.
+                    sendAuthenticationError(res, 401, "No token");
+                    Trace.warn("The Authorization header is not a bearer credential");
+                    return;
+                }
+                const token = match[1] ?? "";
+                const decoded = decode(token, { complete: true });
+                const payload = decoded?.payload;
+                if (!decoded || !payload || typeof payload !== "object") {
+                    sendAuthenticationError(res, 401, "Invalid token");
+                    Trace.warn(`Invalid token: ${payload}`);
+                    return;
+                }
+                const header = decoded.header;
+
+                // Validate the subject.
+                const subject = payload.sub;
+                if (typeof subject !== "string") {
+                    sendAuthenticationError(res, 401, "Invalid subject");
+                    Trace.warn(`Invalid subject: ${subject}`);
+                    return;
+                }
+
+                // Validate the issuer and audience.
+                const issuer = payload.iss;
+                possibleConfigs = configs.filter(config => config.issuer === issuer);
+                if (possibleConfigs.length === 0) {
+                    sendAuthenticationError(res, 401, "Invalid issuer");
+                    Trace.warn(`Invalid issuer: ${issuer}`);
+                    return;
+                }
+                const audience = payload.aud;
+                possibleConfigs = possibleConfigs.filter(config => config.audience === audience);
+                if (possibleConfigs.length === 0) {
+                    sendAuthenticationError(res, 401, "Invalid audience");
+                    Trace.warn(`Invalid audience: ${audience}`);
+                    return;
+                }
+
+                let verified: string | JwtPayload | undefined;
+                let provider: string = "";
+                try {
+                    // Resolve the single config (and its key) that matches this
+                    // token's kid, then verify with an algorithm allowlist scoped
+                    // to that key alone — never a union across providers, which
+                    // would reopen the RS256->HS256 confusion an allowlist closes.
+                    const resolution = await resolveVerificationKey(header, possibleConfigs);
+                    if (resolution.outcome === "unavailable") {
+                        // We could not reach the authority that would have proven
+                        // this token good or bad, so we cannot claim it is bad.
+                        // A 401 here would tell a client with a perfectly valid
+                        // token to go get another one, which will not help.
+                        Trace.warn(`Unable to reach the signing key endpoint for key ID ${header.kid}: ${resolution.error.message}`);
+                        sendAuthenticationError(res, 503, "Authentication provider unavailable", 5);
                         return;
                     }
-                    const header = decoded.header;
-
-                    // Validate the subject.
-                    const subject = payload.sub;
-                    if (typeof subject !== "string") {
-                        sendAuthenticationError(res, 401, "Invalid subject");
-                        Trace.warn(`Invalid subject: ${subject}`);
-                        return;
+                    if (resolution.outcome === "resolved") {
+                        verified = await verifyToken(token, resolution.key, resolution.algorithms);
+                        provider = resolution.provider;
+                    } else {
+                        // The endpoint answered and does not publish this kid, so
+                        // the token really is unverifiable.
+                        Trace.warn(`No signing key for key ID: ${header.kid}`);
                     }
+                } catch (error) {
+                    Trace.warn(`Error during authentication: ${error instanceof Error ? error.message : error}`);
+                }
 
-                    // Validate the issuer and audience.
-                    const issuer = payload.iss;
-                    possibleConfigs = configs.filter(config => config.issuer === issuer);
-                    if (possibleConfigs.length === 0) {
-                        sendAuthenticationError(res, 401, "Invalid issuer");
-                        Trace.warn(`Invalid issuer: ${issuer}`);
-                        return;
-                    }
-                    const audience = payload.aud;
-                    possibleConfigs = possibleConfigs.filter(config => config.audience === audience);
-                    if (possibleConfigs.length === 0) {
-                        sendAuthenticationError(res, 401, "Invalid audience");
-                        Trace.warn(`Invalid audience: ${audience}`);
-                        return;
-                    }
+                if (!verified) {
+                    sendAuthenticationError(res, 401, "Invalid signature");
+                    Trace.warn(`Invalid signature`);
+                    return;
+                }
 
-                    let verified: string | JwtPayload | undefined;
-                    let provider: string = "";
-                    try {
-                        // Resolve the single config (and its key) that matches this
-                        // token's kid, then verify with an algorithm allowlist scoped
-                        // to that key alone — never a union across providers, which
-                        // would reopen the RS256->HS256 confusion an allowlist closes.
-                        const resolution = await resolveVerificationKey(header, possibleConfigs);
-                        if (resolution.outcome === "unavailable") {
-                            // We could not reach the authority that would have proven
-                            // this token good or bad, so we cannot claim it is bad.
-                            // A 401 here would tell a client with a perfectly valid
-                            // token to go get another one, which will not help.
-                            Trace.warn(`Unable to reach the signing key endpoint for key ID ${header.kid}: ${resolution.error.message}`);
-                            sendAuthenticationError(res, 503, "Authentication provider unavailable", 5);
-                            return;
-                        }
-                        if (resolution.outcome === "resolved") {
-                            verified = await verifyToken(token, resolution.key, resolution.algorithms);
-                            provider = resolution.provider;
-                        } else {
-                            // The endpoint answered and does not publish this kid, so
-                            // the token really is unverifiable.
-                            Trace.warn(`No signing key for key ID: ${header.kid}`);
-                        }
-                    } catch (error) {
-                        Trace.warn(`Error during authentication: ${error instanceof Error ? error.message : error}`);
-                    }
-
-                    if (!verified) {
-                        sendAuthenticationError(res, 401, "Invalid signature");
-                        Trace.warn(`Invalid signature`);
-                        return;
-                    }
-
-                    // Pass the user record to the next handler.
-                    const targetReq = <any>req;
-                    targetReq.user = {
-                        id: subject,
-                        provider: provider,
-                        profile: {
-                            displayName: selectDisplayName(payload)
-                        }
+                // Pass the user record to the next handler.
+                const targetReq = <any>req;
+                targetReq.user = {
+                    id: subject,
+                    provider: provider,
+                    profile: {
+                        displayName: selectDisplayName(payload)
                     }
                 }
             }
