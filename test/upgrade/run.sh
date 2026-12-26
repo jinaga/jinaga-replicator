@@ -248,6 +248,12 @@ probes() {
       expect "F13 JINAGA_MAX_SAVE_LINE_BYTES=1MB fails initialization, naming the variable" \
         bash -c "grep -q 'initialization failed' <<<'$out' && docker logs jr-probe 2>&1 | grep -q 'JINAGA_MAX_SAVE_LINE_BYTES is set to'"
       docker rm -f jr-probe >/dev/null
+      # The export interval (#99). The replicator exits while the empty data
+      # folder is still being initialized, and the container must exit with it.
+      start jr-probe "$img" open 18090 - -e OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9 -e OTEL_METRIC_EXPORT_INTERVAL=soon
+      for _ in $(seq 1 60); do [ "$(docker inspect jr-probe --format '{{.State.Running}}')" = false ] && break; sleep 0.5; done
+      expect "T7 OTEL_METRIC_EXPORT_INTERVAL=soon stops the container, naming the variable" exited_with jr-probe 'OTEL_METRIC_EXPORT_INTERVAL is set to "soon"'
+      docker rm -f jr-probe >/dev/null
       # The realm (#87).
       start jr-probe "$img" closed 18090 - -e JINAGA_AUTHENTICATION_REALM=example
       wait_ready 18090 >/dev/null
@@ -322,8 +328,8 @@ mesh() {
 }
 
 metrics() {
-  heading "Metrics: OpenTelemetryTracer.metric reuses its instruments"
-  (cd ../.. && npm run build --silent) && node metrics.mjs | tee "$WORK/metrics.out"
+  heading "Metrics: what telemetry instruments, and what it exports"
+  (cd ../.. && npm run build --silent) && { node metrics.mjs; node telemetry.mjs; } | tee "$WORK/metrics.out"
   failures=$((failures + $(grep -c '^FAIL' "$WORK/metrics.out")))
 }
 

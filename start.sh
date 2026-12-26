@@ -129,7 +129,15 @@ stop_all() {
   wait "$replicator_pid" 2>/dev/null
   # SIGINT is PostgreSQL's fast shutdown: it disconnects any clients and
   # checkpoints, without waiting for sessions to end on their own.
-  kill -INT "$postgres_pid" 2>/dev/null
+  #
+  # While the entrypoint initializes an empty data folder it ignores SIGINT, so
+  # one signal sent then is lost, and the server it goes on to start would keep
+  # the container up with no replicator. Repeat it until the process is gone.
+  # Initialization is left to finish, because a half-initialized folder would
+  # not be initialized again on the next start.
+  while kill -INT "$postgres_pid" 2>/dev/null; do
+    sleep 0.2
+  done
   wait "$postgres_pid" 2>/dev/null
 }
 
