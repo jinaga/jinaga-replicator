@@ -52,10 +52,10 @@ export class OpenTelemetryTracer implements Tracer {
       span.end();
       const [seconds, nanoseconds] = process.hrtime(startTime);
       const duration = seconds * 1000 + nanoseconds / 1e6;
-      histogram.record(duration, {
-        data,
-        success,
-      });
+      // The data is on the span only. For a feed it is the feed's hash, and as
+      // an attribute here it would keep a series for each feed for the life of
+      // the process, all of them sent again in every export.
+      histogram.record(duration, { success });
     }
   }
 

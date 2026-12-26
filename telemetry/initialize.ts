@@ -8,15 +8,28 @@ import { BatchLogRecordProcessor } from '@opentelemetry/sdk-logs';
 import { MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { NodeSDK } from "@opentelemetry/sdk-node";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
-import { ConsoleTracer, Trace } from "jinaga";
+import { readMetricExportInterval } from "./exportInterval";
 
 let sdk: NodeSDK | undefined;
+let meterProvider: MeterProvider | undefined;
 
 const OTEL_EXPORTER_OTLP_ENDPOINT = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
 const OTEL_SERVICE_NAME = process.env.OTEL_SERVICE_NAME;
 
 // Set up telemetry if endpoint is configured
 if (OTEL_EXPORTER_OTLP_ENDPOINT) {
+    // An invalid interval throws here, while the module loads, so the process
+    // exits before it starts to serve.
+    const exportIntervalMillis = readMetricExportInterval();
+
+    // getNodeAutoInstrumentations reads this variable, and instruments every
+    // library it knows when it is unset. The hooks on pg, net, dns and express
+    // slow a busy replicator even for a trace that is not sampled, so only http
+    // is instrumented unless an operator asks for more.
+    if (!process.env.OTEL_NODE_ENABLED_INSTRUMENTATIONS?.trim()) {
+        process.env.OTEL_NODE_ENABLED_INSTRUMENTATIONS = "http";
+    }
+
     const traceExporter = new OTLPTraceExporter({
         url: OTEL_EXPORTER_OTLP_ENDPOINT
     });
@@ -27,13 +40,13 @@ if (OTEL_EXPORTER_OTLP_ENDPOINT) {
     const metricExporter = new OTLPMetricExporter({
         url: OTEL_EXPORTER_OTLP_ENDPOINT
     });
-    const meterProvider = new MeterProvider({
+    meterProvider = new MeterProvider({
         resource: new Resource({
             [ATTR_SERVICE_NAME]: OTEL_SERVICE_NAME || 'jinaga-replicator',
         }),
         readers: [new PeriodicExportingMetricReader({
             exporter: metricExporter,
-            exportIntervalMillis: 1000 // Export metrics every second
+            exportIntervalMillis
         })]
     });
     metrics.setGlobalMeterProvider(meterProvider);
@@ -53,9 +66,16 @@ if (OTEL_EXPORTER_OTLP_ENDPOINT) {
 
 export default async function shutdownTelemetry() {
     if (!sdk) {
-        return Promise.resolve();
+        return;
     }
-    return sdk.shutdown()
-        .then(() => console.log('Tracing terminated'))
-        .catch((error: any) => console.log('Error terminating tracing', error));
+    // The SDK does not own the meter provider created above, so it is shut down
+    // here too. That exports what was recorded since the last interval. Each is
+    // reported on its own, so a failure of one does not cut the other short.
+    await Promise.all([
+        sdk.shutdown()
+            .then(() => console.log('Tracing terminated'))
+            .catch((error: any) => console.log('Error terminating tracing', error)),
+        meterProvider?.shutdown()
+            .catch((error: any) => console.log('Error terminating metrics', error))
+    ]);
 }

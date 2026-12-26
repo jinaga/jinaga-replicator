@@ -660,6 +660,8 @@ The Jinaga Replicator can be configured using environment variables. Below are t
 - `JINAGA_SKIP_DATABASE_SETUP`: Set to `true` to start without applying the database schema upgrade described in [Database upgrades](#database-upgrades). Default is `false`. Use it only if you run `setup.sql` and `grant.sql` yourself, for example in a maintenance window on a very large database. Until both have run, `/ready` answers `database not ready`.
 - `OTEL_EXPORTER_OTLP_ENDPOINT`: The OpenTelemetry OTLP endpoint accepting gRPC. If not set, OpenTelemetry will not be enabled.
 - `OTEL_SERVICE_NAME`: The OpenTelemetry service name. Default is `jinaga-replicator`.
+- `OTEL_NODE_ENABLED_INSTRUMENTATIONS`: The libraries that OpenTelemetry instruments, as a comma-separated list. Default is `http`. It has an effect only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. The default leaves out spans for database statements, the route in a request span's name, and the `db.client.*` metrics. To turn those back on, at some cost to a busy replicator, set it to `http,pg,express`.
+- `OTEL_METRIC_EXPORT_INTERVAL`: The time between metric exports, in milliseconds. Default is `15000`. It is read only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. An unset or empty value takes the default. Any other value that is not a whole number from 1 to 2147483647 stops the replicator at startup: the process exits, and the log names the variable and the value. Metrics recorded since the last export are sent when the replicator stops.
 
 ### Feed log
 
