@@ -494,6 +494,21 @@ psql "<owner's connection string>" -1 -v ON_ERROR_STOP=1 \
 
 The replicator starts serving within a few seconds, without a restart.
 
+## Upgrading from 4.3 to 5.0
+
+Version 5.0 upgrades `jinaga` to 8.0 and `jinaga-server` to 5.0. The database schema does not change. It is a major version because some policy files that 4.3 loaded are now refused.
+
+**Load your policy files with this version before you deploy it.** Start the new image with copies of your policy and authentication folders, and an empty data folder. If `/ready` answers `ready`, they load. If it answers `initialization failed`, the container log names the file and the reason.
+
+- **An authorization rule must select a `Jinaga.User` or a `Jinaga.Device`.** A policy file with a rule that selects any other type fails to load. Most of these rules admitted nobody. One kind did work: a rule that selects your own fact type whose only field is `publicKey`. Continue such a rule from that fact to the user or device it should admit. The log names the label and its type. With `JINAGA_POLICIES_WATCH`, a changed file that has such a rule is not applied, and the rules already loaded stay in force.
+- **An `Authorization` header that is not a bearer credential is answered `401`,** even where anonymous access is allowed. It used to be ignored, so the request was served as anonymous. If a proxy in front of the replicator uses another scheme, configure it to remove the header.
+- **The text of a `401` for a bad token has changed.** Each cause now has its own message, such as `The access token has expired`. A client that matches the old text, such as `Invalid signature`, must change. `No token` is the same. See [Authentication Responses](#authentication-responses).
+- **`POST /jinaga/feeds` answers `400` when text follows the specification.** The extra text used to be ignored, so a body with two specifications registered only the first. Trailing whitespace is still allowed.
+- **A feed stream sends a blank line every 30 seconds.** The Jinaga clients for JavaScript (since 5.7) and .NET skip blank lines. If you read the stream with your own code, skip them too.
+- **OpenTelemetry collects less by default.** Only `http` is instrumented, so there are no spans for database statements, no route in the name of a request span, and no `db.client.*` metrics. Set `OTEL_NODE_ENABLED_INSTRUMENTATIONS=http,pg,express` to restore them. Metrics are exported every 15 seconds rather than every second; `OTEL_METRIC_EXPORT_INTERVAL` changes that. The `*_duration` metrics no longer have a `data` attribute, so a dashboard that groups by it loses that breakdown.
+
+To roll back, start the 4.3 image on the same data folder.
+
 ## Upgrading from 4.2 to 4.3
 
 Version 4.3 upgrades `jinaga` to 7.0.2 and `jinaga-server` to 4.2. The database schema does not change. Check these before you upgrade:

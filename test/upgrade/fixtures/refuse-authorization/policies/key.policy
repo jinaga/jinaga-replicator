@@ -1,0 +1,8 @@
+authorization {
+    any H.Key
+    (d: H.Doc) {
+        k: H.Key [
+            k = d->key: H.Key
+        ]
+    } => k
+}
