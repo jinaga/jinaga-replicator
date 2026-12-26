@@ -3,7 +3,7 @@ import { NextFunction, Request, Response } from "express";
 import { readdir, readFile } from "fs/promises";
 import * as iconv from "iconv-lite";
 import { Trace } from "jinaga";
-import { Algorithm, decode, JwtHeader, JwtPayload, verify } from "jsonwebtoken";
+import { Algorithm, decode, JwtHeader, JwtPayload, NotBeforeError, TokenExpiredError, verify } from "jsonwebtoken";
 import jwksRsa = require("jwks-rsa");
 import { join } from "path";
 
@@ -37,14 +37,41 @@ const BEARER_CREDENTIAL = /^Bearer(?: +(.*))?$/i;
 // sniffing is disabled — the same treatment jinaga-server 3.7.5 gave its own
 // error bodies. Unlike those, every message here is a fixed literal with no
 // client-supplied text in it, so there is nothing to escape.
-function sendAuthenticationError(res: Response, status: number, message: string, retryAfterSeconds?: number): void {
+function sendAuthenticationError(res: Response, status: number, message: string, headers: Record<string, string>): void {
     res.set('Access-Control-Allow-Origin', '*');
     res.set('X-Content-Type-Options', 'nosniff');
-    if (retryAfterSeconds !== undefined) {
-        res.set('Retry-After', String(retryAfterSeconds));
-    }
+    res.set(headers);
     res.type("text");
     res.status(status).send(message);
+}
+
+// Why a presented token is refused. Each is sent as the challenge's
+// error_description and as the body, and is logged. They must stay fixed
+// literals with no double quote or backslash, since they are sent as HTTP
+// quoted-strings.
+const TOKEN_ERRORS = {
+    malformed: "The access token is malformed",
+    subject: "The access token names no subject",
+    issuer: "The access token's issuer is not trusted",
+    audience: "The access token's audience is not this replicator",
+    signingKey: "The access token's signing key is unknown",
+    expired: "The access token has expired",
+    notYetValid: "The access token is not yet valid",
+    signature: "The access token's signature does not verify"
+} as const;
+
+type TokenError = typeof TOKEN_ERRORS[keyof typeof TOKEN_ERRORS];
+
+// jsonwebtoken verifies the signature before it looks at nbf and exp, so a
+// forged token is never reported as merely expired.
+function describeVerificationError(error: unknown): TokenError {
+    if (error instanceof TokenExpiredError) {
+        return TOKEN_ERRORS.expired;
+    }
+    if (error instanceof NotBeforeError) {
+        return TOKEN_ERRORS.notYetValid;
+    }
+    return TOKEN_ERRORS.signature;
 }
 
 // OpenID Connect Core 1.0 §5.1 names the display name claim `name`, with
@@ -72,7 +99,26 @@ function selectDisplayName(payload: JwtPayload): string {
     return "";
 }
 
-export function authenticate(configs: AuthenticationConfiguration[], allowAnonymous: boolean) {
+export function authenticate(configs: AuthenticationConfiguration[], allowAnonymous: boolean, realm: string) {
+    // RFC 9110 §15.5.2 requires a challenge on every 401. readAuthenticationRealm
+    // has checked that the realm needs no escaping.
+    const challenge = `Bearer realm="${realm}"`;
+
+    // No usable token was presented, so the challenge carries no error code
+    // (RFC 6750 §3.1).
+    function refuseMissingToken(res: Response, logMessage: string): void {
+        sendAuthenticationError(res, 401, "No token", { 'WWW-Authenticate': challenge });
+        Trace.warn(logMessage);
+    }
+
+    // A token was presented and is bad. The detail is only logged.
+    function refuseToken(res: Response, description: TokenError, detail?: string): void {
+        sendAuthenticationError(res, 401, description, {
+            'WWW-Authenticate': `${challenge}, error="invalid_token", error_description="${description}"`
+        });
+        Trace.warn(detail === undefined ? description : `${description}: ${detail}`);
+    }
+
     return async (req: Request, res: Response, next: NextFunction) => {
         let possibleConfigs: AuthenticationConfiguration[] = configs;
 
@@ -89,16 +135,14 @@ export function authenticate(configs: AuthenticationConfiguration[], allowAnonym
                 const match = authorization.match(BEARER_CREDENTIAL);
                 if (!match) {
                     // The header may hold a password, so it is not logged.
-                    sendAuthenticationError(res, 401, "No token");
-                    Trace.warn("The Authorization header is not a bearer credential");
+                    refuseMissingToken(res, "The Authorization header is not a bearer credential");
                     return;
                 }
                 const token = match[1] ?? "";
                 const decoded = decode(token, { complete: true });
                 const payload = decoded?.payload;
                 if (!decoded || !payload || typeof payload !== "object") {
-                    sendAuthenticationError(res, 401, "Invalid token");
-                    Trace.warn(`Invalid token: ${payload}`);
+                    refuseToken(res, TOKEN_ERRORS.malformed);
                     return;
                 }
                 const header = decoded.header;
@@ -106,8 +150,7 @@ export function authenticate(configs: AuthenticationConfiguration[], allowAnonym
                 // Validate the subject.
                 const subject = payload.sub;
                 if (typeof subject !== "string") {
-                    sendAuthenticationError(res, 401, "Invalid subject");
-                    Trace.warn(`Invalid subject: ${subject}`);
+                    refuseToken(res, TOKEN_ERRORS.subject, `${subject}`);
                     return;
                 }
 
@@ -115,19 +158,16 @@ export function authenticate(configs: AuthenticationConfiguration[], allowAnonym
                 const issuer = payload.iss;
                 possibleConfigs = configs.filter(config => config.issuer === issuer);
                 if (possibleConfigs.length === 0) {
-                    sendAuthenticationError(res, 401, "Invalid issuer");
-                    Trace.warn(`Invalid issuer: ${issuer}`);
+                    refuseToken(res, TOKEN_ERRORS.issuer, `${issuer}`);
                     return;
                 }
                 const audience = payload.aud;
                 possibleConfigs = possibleConfigs.filter(config => config.audience === audience);
                 if (possibleConfigs.length === 0) {
-                    sendAuthenticationError(res, 401, "Invalid audience");
-                    Trace.warn(`Invalid audience: ${audience}`);
+                    refuseToken(res, TOKEN_ERRORS.audience, `${audience}`);
                     return;
                 }
 
-                let verified: string | JwtPayload | undefined;
                 let provider: string = "";
                 try {
                     // Resolve the single config (and its key) that matches this
@@ -141,24 +181,20 @@ export function authenticate(configs: AuthenticationConfiguration[], allowAnonym
                         // A 401 here would tell a client with a perfectly valid
                         // token to go get another one, which will not help.
                         Trace.warn(`Unable to reach the signing key endpoint for key ID ${header.kid}: ${resolution.error.message}`);
-                        sendAuthenticationError(res, 503, "Authentication provider unavailable", 5);
+                        sendAuthenticationError(res, 503, "Authentication provider unavailable", { 'Retry-After': "5" });
                         return;
                     }
                     if (resolution.outcome === "resolved") {
-                        verified = await verifyToken(token, resolution.key, resolution.algorithms);
+                        await verifyToken(token, resolution.key, resolution.algorithms);
                         provider = resolution.provider;
                     } else {
                         // The endpoint answered and does not publish this kid, so
                         // the token really is unverifiable.
-                        Trace.warn(`No signing key for key ID: ${header.kid}`);
+                        refuseToken(res, TOKEN_ERRORS.signingKey, `${header.kid}`);
+                        return;
                     }
                 } catch (error) {
-                    Trace.warn(`Error during authentication: ${error instanceof Error ? error.message : error}`);
-                }
-
-                if (!verified) {
-                    sendAuthenticationError(res, 401, "Invalid signature");
-                    Trace.warn(`Invalid signature`);
+                    refuseToken(res, describeVerificationError(error), error instanceof Error ? error.message : String(error));
                     return;
                 }
 
@@ -173,8 +209,7 @@ export function authenticate(configs: AuthenticationConfiguration[], allowAnonym
                 }
             }
             else if (!allowAnonymous) {
-                sendAuthenticationError(res, 401, "No token");
-                Trace.warn("No access token provided");
+                refuseMissingToken(res, "No access token provided");
                 return;
             }
             next();

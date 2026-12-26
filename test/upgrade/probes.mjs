@@ -298,7 +298,7 @@ let r: H.Root = { name: "given-only-${run}" }
       ["Token abc", "No token"],
       ["Bearerabc", "No token"],
       ["", "No token"],
-      ["Bearer", "Invalid token"]
+      ["Bearer", "The access token is malformed"]
     ]) {
       const r = await readWith(authorization);
       check(`A2 "${authorization}" is answered 401 ${reason}`, r.status === 401 && r.text === reason, short(r));
@@ -316,10 +316,56 @@ let r: H.Root = { name: "given-only-${run}" }
 
     const forged = await readWith(`bearer ${valid.slice(0, valid.lastIndexOf("."))}.AAAA`);
     check("A4 a lowercase scheme does not skip the signature check",
-      forged.status === 401 && forged.text === "Invalid signature", short(forged));
+      forged.status === 401 && forged.text === "The access token's signature does not verify", short(forged));
 
     const preflight = await request(`${base}/read`, { method: "OPTIONS" });
     check("A5 OPTIONS needs no authentication", preflight.status < 300, short(preflight));
+  },
+
+  // #87: every 401 carries a challenge, and a bad token's names what is wrong
+  // with it. Run by run.sh with the default realm, and with EXPECT_REALM.
+  async challenges() {
+    const realm = `Bearer realm="${process.env.EXPECT_REALM || "jinaga"}"`;
+    const now = Math.floor(Date.now() / 1000);
+    const login = authorization => request(`${base}/login`, { method: "GET", authorization });
+    const challenge = r => r.headers.get("www-authenticate");
+    const detail = r => `${short(r)}; ${challenge(r)}`;
+
+    for (const [name, authorization] of [["no header", undefined], ["another scheme", "Basic dXNlcjpwYXNz"]]) {
+      const r = await login(authorization);
+      check(`A7 ${name} is challenged with the realm and no error`,
+        r.status === 401 && r.text === "No token" && challenge(r) === realm, detail(r));
+    }
+
+    const sub = `challenges-${run}`;
+    const bad = (claims, header) => token(sub, sub, { claims, header });
+    const valid = token(sub);
+    const forge = t => `${t.slice(0, t.lastIndexOf("."))}.AAAA`;
+    for (const [name, credential, description] of [
+      ["a bare Bearer", "", "The access token is malformed"],
+      ["an undecodable token", "x.y.z", "The access token is malformed"],
+      ["a token with no sub", bad({ sub: undefined }), "The access token names no subject"],
+      ["an unknown iss", bad({ iss: "stranger" }), "The access token's issuer is not trusted"],
+      ["an unknown aud", bad({ aud: "elsewhere" }), "The access token's audience is not this replicator"],
+      ["an unknown kid", bad({}, { kid: "stranger" }), "The access token's signing key is unknown"],
+      ["no kid", bad({}, { kid: undefined }), "The access token's signing key is unknown"],
+      ["an expired token", bad({ exp: now - 60 }), "The access token has expired"],
+      ["a token with nbf ahead", bad({ nbf: now + 600 }), "The access token is not yet valid"],
+      ["a bad signature", forge(valid), "The access token's signature does not verify"],
+      ["a bad signature on an expired token", forge(bad({ exp: now - 60 })), "The access token's signature does not verify"]
+    ]) {
+      const r = await login(`Bearer ${credential}`);
+      check(`A8 ${name} is answered "${description}"`,
+        r.status === 401 && r.text === description
+        && challenge(r) === `${realm}, error="invalid_token", error_description="${description}"`, detail(r));
+    }
+
+    const outage = await login(`Bearer ${bad({ iss: "unreachable" })}`);
+    check("A9 an unreachable signing-key endpoint is 503 with Retry-After and no challenge",
+      outage.status === 503 && outage.headers.get("retry-after") === "5" && challenge(outage) === null, detail(outage));
+
+    const accepted = await login(`Bearer ${valid}`);
+    check("A10 control: a valid token is accepted", accepted.status === 200 && challenge(accepted) === null, detail(accepted));
   },
 
   // #85: with allow-anonymous, no header is anonymous, and a header that is not

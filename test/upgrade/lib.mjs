@@ -8,12 +8,13 @@ const { dehydrateFact, serializeGraph } = require("jinaga");
 
 export const secret = "upgrade-harness-shared-secret-not-for-production";
 
-// An HS256 token the fixtures' harness.provider accepts.
-export function token(sub, name = sub) {
+// An HS256 token the fixtures' harness.provider accepts. `claims` and `header`
+// override its parts, for a test that needs a bad one; undefined omits a field.
+export function token(sub, name = sub, { claims = {}, header = {} } = {}) {
   const b64 = o => Buffer.from(JSON.stringify(o)).toString("base64url");
   const now = Math.floor(Date.now() / 1000);
-  const head = b64({ alg: "HS256", typ: "JWT", kid: "harness" });
-  const body = b64({ iss: "upgrade-harness", aud: "replicator", sub, name, iat: now, exp: now + 3600 });
+  const head = b64({ alg: "HS256", typ: "JWT", kid: "harness", ...header });
+  const body = b64({ iss: "upgrade-harness", aud: "replicator", sub, name, iat: now, exp: now + 3600, ...claims });
   const sig = createHmac("sha256", secret).update(`${head}.${body}`).digest("base64url");
   return `${head}.${body}.${sig}`;
 }
@@ -35,7 +36,7 @@ export async function request(url, { method = "POST", body, contentType, auth, a
   const text = await res.text();
   let json;
   try { json = JSON.parse(text); } catch { json = undefined; }
-  return { status: res.status, type: res.headers.get("content-type"), text, json };
+  return { status: res.status, type: res.headers.get("content-type"), headers: res.headers, text, json };
 }
 
 // The fact records of an object graph, predecessors first.

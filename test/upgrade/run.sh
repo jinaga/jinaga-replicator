@@ -192,7 +192,7 @@ probes() {
       docker rm -f jr-probe >/dev/null
     done
     for spec in "shapes open" "lineLimit open" "batch batch" "feeds feeds" "givenOnly given-only" "content content" \
-        "closed closed" "anonymous open"; do
+        "closed closed" "challenges closed" "anonymous open"; do
       read -r group fixture <<<"$spec"
       start jr-probe "$img" $fixture 18090 -
       if wait_ready 18090 >/dev/null; then
@@ -247,6 +247,16 @@ probes() {
       out=$(wait_ready 18090)
       expect "F13 JINAGA_MAX_SAVE_LINE_BYTES=1MB fails initialization, naming the variable" \
         bash -c "grep -q 'initialization failed' <<<'$out' && docker logs jr-probe 2>&1 | grep -q 'JINAGA_MAX_SAVE_LINE_BYTES is set to'"
+      docker rm -f jr-probe >/dev/null
+      # The realm (#87).
+      start jr-probe "$img" closed 18090 - -e JINAGA_AUTHENTICATION_REALM=example
+      wait_ready 18090 >/dev/null
+      EXPECT_REALM=example node probes.mjs challenges http://localhost:18090/jinaga new | grep -E '^(PASS|FAIL)' | tee "$WORK/probe.out"
+      failures=$((failures + $(grep -c '^FAIL' "$WORK/probe.out")))
+      start jr-probe "$img" closed 18090 - -e JINAGA_AUTHENTICATION_REALM='exa"mple'
+      out=$(wait_ready 18090)
+      expect "A11 a realm holding a double quote fails initialization, naming the variable" \
+        bash -c "grep -q 'initialization failed' <<<'$out' && docker logs jr-probe 2>&1 | grep -q 'JINAGA_AUTHENTICATION_REALM is set to'"
       docker rm -f jr-probe >/dev/null
       # Content (#82): the routes are off without JINAGA_CONTENT, the image
       # declares the volume, and a policy reload changes the declared limit.

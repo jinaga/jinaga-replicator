@@ -4,6 +4,7 @@ import express = require("express");
 import * as http from "http";
 import { exceptContentRoutes, JinagaServer, JinagaServerInstance } from "jinaga-server";
 import { authenticate, loadAuthenticationConfigurations } from "./authenticate";
+import { readAuthenticationRealm } from "./authenticationRealm";
 import { readFeedLog } from "./feedLog";
 import { findUpstreamReplicators } from "./findUpstreamReplicators";
 import { waitForDatabase, waitForDatabaseSetup } from "./databaseSetup";
@@ -152,6 +153,7 @@ async function initializeReplicator() {
   const authenticationPath = process.env.JINAGA_AUTHENTICATION || 'authentication';
   const subscriptionPath = process.env.JINAGA_SUBSCRIPTIONS || 'subscriptions';
   const { configs, allowAnonymous } = await loadAuthenticationConfigurations(authenticationPath);
+  const authenticationRealm = readAuthenticationRealm();
   const subscriptions = await loadSubscriptions(subscriptionPath);
 
   const upstreamReplicators = findUpstreamReplicators();
@@ -233,7 +235,7 @@ async function initializeReplicator() {
   // gate mounted at /jinaga can adopt the whole chain in one assignment: a
   // request either sees the fully initialized chain or the 503, never a
   // half-attached one.
-  const authenticateRequest = authenticate(configs, allowAnonymous);
+  const authenticateRequest = authenticate(configs, allowAnonymous, authenticationRealm);
   jinagaHandler = (req, res, next) => {
     authenticateRequest(req, res, error => {
       if (error) {

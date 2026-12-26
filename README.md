@@ -133,11 +133,23 @@ A rejected request distinguishes a problem with the token from a problem on the 
 | Status | Body | Meaning |
 |---|---|---|
 | `401 Unauthorized` | `No token` | No `Authorization` header was sent, and anonymous access is not allowed. Or the header is not a bearer credential, such as `Basic …`. |
-| `401 Unauthorized` | `Invalid token`, `Invalid subject`, `Invalid issuer`, `Invalid audience` | The token is missing after `Bearer` or malformed, or its claims match no configured provider. |
-| `401 Unauthorized` | `Invalid signature` | The signature did not verify, or no configured provider publishes the token's `kid`. |
+| `401 Unauthorized` | `The access token is malformed` | The token is missing after `Bearer`, or cannot be decoded. |
+| `401 Unauthorized` | `The access token names no subject` | The token has no `sub` claim. |
+| `401 Unauthorized` | `The access token's issuer is not trusted` | No configured provider has the token's `iss`. |
+| `401 Unauthorized` | `The access token's audience is not this replicator` | No configured provider with that issuer has the token's `aud`. |
+| `401 Unauthorized` | `The access token's signing key is unknown` | The token has no `kid`, or no configured provider publishes it. |
+| `401 Unauthorized` | `The access token has expired` | The token's `exp` has passed. Get a new token. |
+| `401 Unauthorized` | `The access token is not yet valid` | The token's `nbf` is in the future. |
+| `401 Unauthorized` | `The access token's signature does not verify` | The signature or its algorithm is wrong for the provider's key. |
 | `503 Service Unavailable` | `Authentication provider unavailable` | A `jwks_uri` endpoint could not be reached, so the token could be neither proven nor disproven. |
 
 Every one of these bodies is plain text, sent as `Content-Type: text/plain` with `X-Content-Type-Options: nosniff`.
+
+Every `401` in the table carries a `WWW-Authenticate` challenge that names the realm set by `JINAGA_AUTHENTICATION_REALM`. A `No token` response carries the realm alone. The others add the `invalid_token` error code of RFC 6750, and repeat the body as its description:
+
+```http
+WWW-Authenticate: Bearer realm="jinaga", error="invalid_token", error_description="The access token has expired"
+```
 
 The `503` carries a `Retry-After` header. It means the replicator could not reach the authority that publishes the signing keys — a network failure, a timeout, or a non-2xx response from the JWKS endpoint — not that the token is bad. A client should retry rather than discard an otherwise valid token. A `kid` that the JWKS endpoint answers for but does not publish is a genuine `401`, since the endpoint was reachable and gave a definitive answer.
 
@@ -395,7 +407,7 @@ Content-Type: application/json
 { "status": "not ready", "reason": "database not ready" }
 ```
 
-When initialization failed and will not be retried — a failed upgrade of the image's database, a malformed `.policy` or `.provider` file, a missing configuration directory, an unusable PostgreSQL connection string, an invalid `LOG_LEVEL`, `JINAGA_MAX_SAVE_LINE_BYTES`, `JINAGA_FEED_LOG` or `POSTGRES_*` pool variable, or a specification that the parser refuses. The replicator will stay in this state until it is reconfigured and restarted; the cause is written to the container log:
+When initialization failed and will not be retried — a failed upgrade of the image's database, a malformed `.policy` or `.provider` file, a missing configuration directory, an unusable PostgreSQL connection string, an invalid `LOG_LEVEL`, `JINAGA_MAX_SAVE_LINE_BYTES`, `JINAGA_FEED_LOG`, `JINAGA_AUTHENTICATION_REALM` or `POSTGRES_*` pool variable, or a specification that the parser refuses. The replicator will stay in this state until it is reconfigured and restarted; the cause is written to the container log:
 
 ```
 HTTP/1.1 503 Service Unavailable
@@ -630,6 +642,7 @@ The Jinaga Replicator can be configured using environment variables. Below are t
 - `JINAGA_POLICIES`: The path to the directory where the replicator will look for policy files. Default is `policies`.
 - `JINAGA_POLICIES_WATCH`: Set to `true` to hot-reload policy files without a restart. When enabled, each request cheaply checks (via `stat`) whether the `.policy` files or the `no-security-policies` marker under `JINAGA_POLICIES` have changed — added, edited, or removed — and, if so, rebuilds the rules in the background. Subsequent requests enforce the new rules while in-flight requests finish against the old ones. If a changed file fails to parse, the currently loaded rules are kept and the error is logged. Because it relies on `stat` rather than filesystem-change events, it works over network-mounted policy directories (SMB/NFS, e.g. Azure Files) where inotify-style events are not delivered, adds no background poll loop while idle, and is scale-to-zero friendly. Default is `false`.
 - `JINAGA_AUTHENTICATION`: The path to the directory where the replicator will look for authentication provider files. Default is `authentication`.
+- `JINAGA_AUTHENTICATION_REALM`: The realm named in the `WWW-Authenticate` challenge of a request that fails authentication. Default is `jinaga`. A value with a double quote, a backslash, a control character, or a character outside Latin-1 fails initialization. See [Authentication Responses](#authentication-responses). It does not yet apply to a `401` that a distribution rule causes, such as an anonymous `/read` that a login might allow: that challenge always names `jinaga`.
 - `JINAGA_SUBSCRIPTIONS`: The path to the directory where the replicator will look for subscription files. Default is `subscriptions`.
 - `JINAGA_CONTENT`: The directory where the replicator keeps uploaded content objects. The image sets it to `/var/lib/replicator/content`. When it is unset or empty, the content routes are not mounted. See [Content](#content).
 - `JINAGA_POSTGRES_LISTEN_ADDRESSES`: Opens the image's PostgreSQL to TCP, for example `*`. Default is empty, which means the unix socket only. It is refused unless both passwords below are given. See [Database access](#database-access).
