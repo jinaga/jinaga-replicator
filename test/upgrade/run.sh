@@ -163,9 +163,13 @@ tcp_login() {
     -h "$1" -U "$2" -d replicator -Atc 'select 1' >/dev/null 2>&1
 }
 tcp_refused() { ! tcp_login "$@"; }
+# logged CONTAINER PATTERN [grep options...]: the container's log has PATTERN.
+# grep reads to the end rather than stopping at the first match with -q, which
+# would close the pipe on docker logs. With pipefail that reads as no match.
+logged() { local name=$1 pattern=$2; shift 2; docker logs "$name" 2>&1 | grep "$@" -- "$pattern" >/dev/null; }
 # exited_with CONTAINER TEXT: the container has stopped, and its log has TEXT.
 exited_with() {
-  [ "$(docker inspect "$1" --format '{{.State.Status}}')" = exited ] && docker logs "$1" 2>&1 | grep -q "$2"
+  [ "$(docker inspect "$1" --format '{{.State.Status}}')" = exited ] && logged "$1" "$2"
 }
 
 probes() {
@@ -173,7 +177,7 @@ probes() {
   for pair in "$IMAGE_OLD old" "$IMAGE_NEW new"; do
     read -r img mode <<<"$pair"
     heading "Probes against $img"
-    for fixture in refuse-disconnected refuse-product refuse-subscription; do
+    for fixture in refuse-disconnected refuse-product refuse-subscription refuse-authorization; do
       start jr-probe "$img" $fixture 18090 -
       out=$(wait_ready 18090)
       if [ $mode = new ]; then
@@ -192,7 +196,7 @@ probes() {
       docker rm -f jr-probe >/dev/null
     done
     for spec in "shapes open" "lineLimit open" "batch batch" "feeds feeds" "givenOnly given-only" "content content" \
-        "closed closed" "challenges closed" "anonymous open"; do
+        "closed closed" "challenges closed" "anonymous open" "feedStream open"; do
       read -r group fixture <<<"$spec"
       start jr-probe "$img" $fixture 18090 -
       if wait_ready 18090 >/dev/null; then
@@ -314,8 +318,8 @@ mesh() {
     start jr-down "$img" downstream 18094 - -e REPLICATOR_UPSTREAM_1=http://jr-stub:8080/jinaga
     wait_ready 18094 >/dev/null; sleep 5
     local read_feed=false refused=false
-    docker logs jr-stub 2>&1 | grep -q 'GET /jinaga/feeds/stubfeed' && read_feed=true
-    docker logs jr-down 2>&1 | grep -q -i -E 'Error running subscription|ValidationError|decision' && refused=true
+    logged jr-stub 'GET /jinaga/feeds/stubfeed' && read_feed=true
+    logged jr-down 'Error running subscription|ValidationError|decision' -i -E && refused=true
     if [ $mode = new ]; then
       expect "F12 an unknown feed decision does not stop the subscription (read the feed: $read_feed, logged an error: $refused)" \
         test $read_feed = true -a $refused = false

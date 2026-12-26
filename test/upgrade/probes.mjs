@@ -379,6 +379,47 @@ let r: H.Root = { name: "given-only-${run}" }
       const r = await readWith(authorization);
       check(`A6 "${authorization}" is answered 401`, r.status === 401, short(r));
     }
+  },
+
+  // S1, S2: registering a feed, and the blank line an idle stream sends every
+  // 30 seconds. The wait below is what is being measured, so it is real time.
+  async feedStream() {
+    const text = `let c: H.Company = { name: "stream-${run}" }
+(c: H.Company) {
+    o: H.Office [ o->company: H.Company = c ]
+} => o`;
+    const register = body => request(`${base}/feeds`, { contentType: "text/plain", body });
+    const plain = await register(`${text}\n\n`);
+    check("S1 control: a registration with trailing blank lines is served", plain.status === 200, short(plain));
+    const twice = await register(`${text}\n${text}`);
+    check("S1 text after the specification is refused with 400", twice.status === 400, short(twice));
+
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 40000);
+    const started = Date.now();
+    let received = "", blankAfter;
+    try {
+      const stream = await fetch(`${base}/feeds/${plain.json.feeds[0]}`,
+        { headers: { Accept: "application/x-jinaga-feed-stream" }, signal: abort.signal });
+      for await (const chunk of stream.body) {
+        received += Buffer.from(chunk).toString();
+        // Every page ends in exactly two newlines, so a third in a row is the
+        // blank line of an idle stream, however the bytes are split into chunks.
+        if (received.includes("\n\n\n")) {
+          blankAfter = Date.now() - started;
+          break;
+        }
+      }
+    }
+    catch (error) {
+      if (!abort.signal.aborted) throw error;
+    }
+    finally {
+      clearTimeout(timer);
+      abort.abort();
+    }
+    check("S2 an idle feed stream sends a blank line after about 30 seconds",
+      blankAfter > 25000 && blankAfter < 36000, blankAfter ? `${blankAfter} ms` : `none in 40 s; received ${JSON.stringify(received.slice(0, 80))}`);
   }
 };
 
